@@ -8,12 +8,8 @@ import {
 } from "./utils/bilibili-extractor";
 import {
 	DOUYIN_TRANSCRIBE_NEED_PREFIX,
-	findCurrentFeedAwemeId,
-	hasPlayingDouyinVideo,
-	isDouyinFeedUrl,
-	isDouyinUserUrl,
-	isDouyinVideoUrl,
-	parseDouyinUrl,
+	isDouyinSiteUrl,
+	resolveDouyinViewingContext,
 } from "./utils/douyin-extractor";
 import { createLogger } from "./utils/logger";
 
@@ -26,11 +22,17 @@ type PanelTarget =
 	| { platform: "bilibili"; bvid: string; page: number; targetKey: string }
 	| { platform: "douyin"; awemeId: string; targetKey: string };
 
+/** 已完成提示的会话级关闭记录（页面刷新前不再打扰；重转入口见徽标操作） */
+const dismissedDone = new Set<string>();
+
 /**
  * 视频页右下角浮层：AI 转写入口与进度（shadow DOM 隔离）。
  * B 站与抖音共用；仅对"剪藏时确认无字幕"的视频显示（读 extractor 写入的
- * 标记），有字幕轨或已有转写的视频不显示。抖音 feed 页也挂载（用户正在
- * 观看的视频即目标），否则 feed 页剪藏提示"可 AI 转写"却找不到入口。
+ * 标记），有字幕轨或已有转写的视频不显示。
+ * 抖音侧不按入口页分类：任意站内页（feed/搜索/主页模态/分享落地/详情）由
+ * resolveDouyinViewingContext 统一判定"正在观看单个视频"。
+ * 已完成态为小徽标：可换轨重转（抖音 music 轨转出 BGM 时切视频混合轨）、
+ * 可关闭提示；不再常驻大块面板。
  */
 export function initTranscribeUi(): void {
 	if (!isPanelSupportedUrl(location.href)) return;
@@ -57,12 +59,7 @@ export function initTranscribeUi(): void {
 }
 
 function isPanelSupportedUrl(url: string): boolean {
-	return (
-		isBilibiliVideoUrl(url) ||
-		isDouyinVideoUrl(url) ||
-		isDouyinFeedUrl(url) ||
-		isDouyinUserUrl(url)
-	);
+	return isBilibiliVideoUrl(url) || isDouyinSiteUrl(url);
 }
 
 function resolvePanelTarget(): PanelTarget | null {
@@ -77,36 +74,18 @@ function resolvePanelTarget(): PanelTarget | null {
 			targetKey: parsed.bvid,
 		};
 	}
-	if (isDouyinVideoUrl(location.href)) {
-		const { awemeId } = parseDouyinUrl(location.href);
-		if (!awemeId) return null;
+	if (isDouyinSiteUrl(location.href)) {
+		// 通用"正在观看单个视频"判定：URL 路径/参数（modal_id 等）→ 大 video
+		// 视口启发式。搜索页、主页模态、分享落地与 feed/详情页同构处理。
+		const context = resolveDouyinViewingContext(document);
+		if (!context) return null;
 		return {
 			platform: "douyin",
-			awemeId,
-			targetKey: `dy:${awemeId}`,
+			awemeId: context.awemeId,
+			targetKey: `dy:${context.awemeId}`,
 		};
 	}
-	// 抖音 feed 页 / UP 主主页模态播放：目标为当前正在观看的视频
-	let awemeId = "";
-	if (isDouyinUserUrl(location.href)) {
-		if (!hasPlayingDouyinVideo(document)) return null;
-		try {
-			awemeId = new URL(location.href).searchParams.get("modal_id") || "";
-		} catch {
-			awemeId = "";
-		}
-	} else if (isDouyinFeedUrl(location.href)) {
-		awemeId = "";
-	}
-	if (!awemeId) {
-		awemeId = findCurrentFeedAwemeId(document) || "";
-	}
-	if (!awemeId) return null;
-	return {
-		platform: "douyin",
-		awemeId,
-		targetKey: `dy:${awemeId}`,
-	};
+	return null;
 }
 
 async function fetchStatus(targetKey: string): Promise<any> {
@@ -139,6 +118,17 @@ async function hasTranscribeNeed(target: PanelTarget): Promise<boolean> {
 	}
 }
 
+async function clearTranscribeCache(targetKey: string): Promise<void> {
+	try {
+		await browser.runtime.sendMessage({
+			action: "clearTranscribeCache",
+			targetKey,
+		});
+	} catch {
+		// 清理失败不阻断重转（新结果会覆盖旧缓存）
+	}
+}
+
 async function renderPanel(): Promise<void> {
 	document.getElementById(PANEL_ID)?.remove();
 	const target = resolvePanelTarget();
@@ -153,6 +143,12 @@ async function renderPanel(): Promise<void> {
 			logger.info("Panel hidden: subtitles available or not clipped yet");
 			return;
 		}
+	} else if (
+		state.status === "done" &&
+		dismissedDone.has(target.targetKey)
+	) {
+		logger.info("Panel hidden: done notice dismissed this session");
+		return;
 	}
 
 	const host = document.createElement("div");
@@ -162,10 +158,13 @@ async function renderPanel(): Promise<void> {
 	style.textContent = `
 		.box{position:fixed;right:20px;bottom:140px;z-index:2147483646;background:#1e1e1e;color:#eee;
 			border-radius:10px;padding:10px 14px;font:13px/1.5 system-ui,sans-serif;
-			box-shadow:0 4px 16px rgba(0,0,0,.35);max-width:260px}
-		button{background:#7c5cff;color:#fff;border:0;border-radius:6px;padding:6px 12px;
-			cursor:pointer;font-size:13px}
+			box-shadow:0 4px 16px rgba(0,0,0,.35);max-width:280px;display:flex;gap:6px;align-items:center}
+		.box .msg{flex:1}
+		button{background:#7c5cff;color:#fff;border:0;border-radius:6px;padding:4px 10px;
+			cursor:pointer;font-size:12px}
 		button:hover{background:#8d73ff}
+		button.ghost{background:transparent;color:#aaa;border:1px solid #555}
+		button.ghost:hover{color:#ddd;border-color:#888}
 		.done{color:#7ada7a}
 		.error{color:#ff8f8f}
 	`;
@@ -173,17 +172,44 @@ async function renderPanel(): Promise<void> {
 	box.className = "box";
 	shadow.append(style, box);
 
+	const messageSpan = () => {
+		const span = document.createElement("span");
+		span.className = "msg";
+		box.appendChild(span);
+		return span;
+	};
+
 	const render = (currentState: any) => {
 		box.innerHTML = "";
 		box.classList.remove("done", "error");
 		if (currentState?.status === "done") {
 			box.classList.add("done");
-			box.textContent = getMessage("transcribePanelDone");
+			const msg = messageSpan();
+			msg.textContent = getMessage("transcribePanelDone");
+			// 换轨重转：抖音 music 轨转出 BGM 歌词时切视频混合轨再转
+			const redo = document.createElement("button");
+			redo.textContent = getMessage("transcribePanelRedo");
+			redo.title = getMessage("transcribePanelRedoHint");
+			redo.addEventListener("click", () => {
+				void clearTranscribeCache(target.targetKey).then(() => {
+					start({ switchAudio: true });
+				});
+			});
+			const dismiss = document.createElement("button");
+			dismiss.className = "ghost";
+			dismiss.textContent = "✕";
+			dismiss.title = getMessage("transcribePanelDismiss");
+			dismiss.addEventListener("click", () => {
+				dismissedDone.add(target.targetKey);
+				host.remove();
+			});
+			box.append(redo, dismiss);
 			return;
 		}
 		if (currentState?.status === "failed") {
 			box.classList.add("error");
-			box.textContent = getMessage("transcribePanelFailed");
+			const msg = messageSpan();
+			msg.textContent = getMessage("transcribePanelFailed");
 			const retry = document.createElement("button");
 			retry.textContent = "↻";
 			retry.title = getMessage("transcribePanelButton");
@@ -193,7 +219,8 @@ async function renderPanel(): Promise<void> {
 		}
 		if (currentState?.status === "running") {
 			// init 期间（计划未就绪）显示"启动中"，避免 0/0 的怪异进度
-			box.textContent = currentState.starting
+			const msg = messageSpan();
+			msg.textContent = currentState.starting
 				? getMessage("transcribePanelStarting")
 				: getMessage("transcribePanelRunning", [
 						String(currentState.completedChunks ?? 0),
@@ -215,13 +242,17 @@ async function renderPanel(): Promise<void> {
 		render(state);
 	};
 
-	const start = () => {
+	const start = (options?: { switchAudio?: boolean }) => {
 		// 点击后立即进入"启动中"态：init 阶段（取流/建计划）可能数秒，
 		// 此前显示"…"且状态未就绪会被误渲染回按钮，看起来像点击无效闪烁
 		render({ status: "running", starting: true });
 		const message =
 			target.platform === "douyin"
-				? { action: "startDouyinTranscribe", awemeId: target.awemeId }
+				? {
+						action: "startDouyinTranscribe",
+						awemeId: target.awemeId,
+						audioSource: options?.switchAudio ? "video" : "auto",
+					}
 				: {
 						action: "startBilibiliTranscribe",
 						bvid: target.bvid,

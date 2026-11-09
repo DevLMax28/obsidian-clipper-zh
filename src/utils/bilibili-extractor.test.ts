@@ -14,9 +14,12 @@ import {
 	buildBilibiliTranscriptMarkdown,
 	extractBilibiliStructuredContent,
 	isBilibiliVideoUrl,
+	mergeBilingualTranscripts,
 	normalizeBilibiliSubtitleUrl,
 	parseBilibiliUrl,
+	readBilibiliSubtitleSelection,
 	resolveBilibiliPage,
+	selectBilibiliSubtitleTrack,
 } from "./bilibili-extractor";
 import browser from "./browser-polyfill";
 
@@ -1197,5 +1200,98 @@ describe("subtitle track stability fingerprint", () => {
 		);
 		expect(content?.transcriptText).toBe("签名轮换下的正常字幕");
 		expect(content?.subtitleNotice).toBe("");
+	});
+});
+
+describe("字幕跟随播放器选择", () => {
+	const tracks = [
+		{ lan: "ai-zh", lan_doc: "中文（自动生成）", subtitle_url: "//a.hdslb.com/bfs/ai_subtitle/prod/zh-111.json?auth=1" },
+		{ lan: "en", lan_doc: "English", subtitle_url: "https://a.hdslb.com/bfs/ai_subtitle/prod/en-222.json?auth=2" },
+	];
+
+	test("播放器侧选择优先于默认语言优先级", () => {
+		// 默认优先级会选中文轨；用户选了英语时应跟随英语
+		const picked = selectBilibiliSubtitleTrack(tracks, {
+			majorLan: "en",
+			minorLan: null,
+		});
+		expect(picked?.lan).toBe("en");
+		// 无选择回退默认：中文优先
+		expect(selectBilibiliSubtitleTrack(tracks, null)?.lan).toBe("ai-zh");
+		expect(selectBilibiliSubtitleTrack(tracks)?.lan).toBe("ai-zh");
+	});
+
+	test("菜单 DOM 激活轨探测（主副=双语）", () => {
+		const { document: doc } = parseHTML(
+			`<html><body>
+				<div class="bpx-player-ctrl-subtitle-major">
+					<div class="bpx-player-ctrl-subtitle-language-item bpx-state-active" data-lan="en">EN</div>
+				</div>
+				<div class="bpx-player-ctrl-subtitle-minor">
+					<div class="bpx-player-ctrl-subtitle-language-item bpx-state-active" data-lan="ai-zh">ZH</div>
+				</div>
+			</body></html>`,
+		);
+		expect(readBilibiliSubtitleSelection(doc as unknown as Document, tracks)).toEqual({
+			majorLan: "en",
+			minorLan: "ai-zh",
+		});
+	});
+
+	test("资源表探测：单轨=单语选择，双轨=双语（外文为主）", () => {
+		const { document: doc } = parseHTML("<html><body></body></html>");
+		const view = doc.defaultView as any;
+		// 仅中文轨被拉取过
+		view.performance = {
+			now: () => 60_000,
+			getEntriesByType: () => [
+				{ name: "https://a.hdslb.com/bfs/ai_subtitle/prod/zh-111.json?auth=9", startTime: 50_000 },
+			],
+		};
+		const single = readBilibiliSubtitleSelection(doc as unknown as Document, tracks);
+		expect(single).toEqual({ majorLan: "ai-zh", minorLan: null });
+		// 双轨被拉取 = 双语模式：外文为主、中文为辅
+		view.performance.getEntriesByType = () => [
+			{ name: "https://a.hdslb.com/bfs/ai_subtitle/prod/zh-111.json?auth=9", startTime: 50_000 },
+			{ name: "https://a.hdslb.com/bfs/ai_subtitle/prod/en-222.json?auth=9", startTime: 55_000 },
+		];
+		const bilingual = readBilibiliSubtitleSelection(doc as unknown as Document, tracks);
+		expect(bilingual).toEqual({ majorLan: "en", minorLan: "ai-zh" });
+	});
+
+	test("无菜单无资源记录返回 null", () => {
+		const { document: doc } = parseHTML("<html><body></body></html>");
+		// linkedom 共享全局 window：清掉前序用例注入的资源表，模拟无记录
+		(doc.defaultView as any).performance = {
+			now: () => 1000,
+			getEntriesByType: () => [],
+		};
+		expect(
+			readBilibiliSubtitleSelection(doc as unknown as Document, tracks),
+		).toBeNull();
+	});
+});
+
+describe("mergeBilingualTranscripts", () => {
+	test("按时间重叠配对为 原文（译文），未配对内容不丢", () => {
+		const primary = [
+			{ from: 0, to: 2, content: "Hello" },
+			{ from: 2.5, to: 4, content: "World" },
+		];
+		const secondary = [
+			{ from: 0.2, to: 1.8, content: "你好" },
+			{ from: 10, to: 12, content: "孤立译文" },
+		];
+		const merged = mergeBilingualTranscripts(primary, secondary);
+		expect(merged[0]).toEqual({ from: 0, to: 2, content: "Hello（你好）" });
+		expect(merged[1]).toEqual({ from: 2.5, to: 4, content: "World" });
+		expect(merged).toHaveLength(3);
+		expect(merged[2]).toEqual({ from: 10, to: 12, content: "孤立译文" });
+	});
+
+	test("单边为空时原样返回拷贝", () => {
+		const cues = [{ from: 0, to: 1, content: "x" }];
+		expect(mergeBilingualTranscripts(cues, [])).toEqual(cues);
+		expect(mergeBilingualTranscripts([], cues)).toEqual(cues);
 	});
 });

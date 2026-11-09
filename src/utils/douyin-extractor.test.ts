@@ -20,6 +20,8 @@ import {
 	isDouyinVideoUrl,
 	parseDouyinUrl,
 	parseWebVttCues,
+	resolveDouyinViewingContext,
+	sanitizeDouyinHashtags,
 	selectDouyinCaptionTrack,
 } from "./douyin-extractor";
 import browser from "./browser-polyfill";
@@ -416,7 +418,7 @@ describe("feed 页与陈列页", () => {
 		const doc = makeDoc("https://www.douyin.com/?recommend=1");
 		const content = await extractDouyinStructuredContent(doc);
 		cleanup();
-		expect(content?.subtitleNotice).toContain("详情页");
+		expect(content?.subtitleNotice).toContain("播放");
 	});
 
 	test("陈列页（用户主页/收藏）给出指引兜底而非整页内容", async () => {
@@ -506,5 +508,116 @@ describe("collectDouyinAwemeAudio（SSR/桥合并）", () => {
 		cleanup();
 		expect(audio?.audioUrl).toBe(AWEME.music.play_url.url_list[0]);
 		expect(audio?.durationSec).toBe(90);
+	});
+});
+
+describe("sanitizeDouyinHashtags", () => {
+	test("半角话题井号转全角，保留文本", () => {
+		expect(sanitizeDouyinHashtags("#健身 第30天 #自律")).toBe(
+			"＃健身 第30天 ＃自律",
+		);
+	});
+	test("行首/括号后转换，句中普通 # 不受影响", () => {
+		expect(sanitizeDouyinHashtags("第一行\n#话题1（#话题2）")).toBe(
+			"第一行\n＃话题1（＃话题2）",
+		);
+		expect(sanitizeDouyinHashtags("C# 与 F#")).toBe("C# 与 F#");
+	});
+});
+
+describe("resolveDouyinViewingContext", () => {
+	function anchorDoc(url: string, hrefs: string[]): Document {
+		const { document: doc } = parseHTML(
+			`<html><body>${hrefs
+				.map((href) => `<a href="${href}">x</a>`)
+				.join("")}</body></html>`,
+		);
+		Object.defineProperty(doc, "URL", { value: url, configurable: true });
+		return doc as unknown as Document;
+	}
+
+	test("详情页路径直接命中（含 share 短链形态）", () => {
+		expect(
+			resolveDouyinViewingContext(
+				anchorDoc("https://www.douyin.com/video/123", []),
+			)?.awemeId,
+		).toBe("123");
+		expect(
+			resolveDouyinViewingContext(
+				anchorDoc("https://www.iesdouyin.com/share/video/456?mid=1", []),
+			)?.awemeId,
+		).toBe("456");
+	});
+
+	test("URL 参数 modal_id / aweme_id 命中（搜索、精选、主页模态）", () => {
+		expect(
+			resolveDouyinViewingContext(
+				anchorDoc("https://www.douyin.com/search/关键词?modal_id=789&type=video", []),
+			)?.awemeId,
+		).toBe("789");
+		expect(
+			resolveDouyinViewingContext(
+				anchorDoc("https://www.douyin.com/user/xyz?aweme_id=111", []),
+			)?.awemeId,
+		).toBe("111");
+	});
+
+	test("feed 页无参数时走视口启发式", () => {
+		const doc = anchorDoc("https://www.douyin.com/?recommend=1", [
+			"/search/x?aweme_id=111",
+			"/video/222",
+		]);
+		const anchors = Array.from(doc.querySelectorAll("a"));
+		const rects = [
+			{ left: 0, top: 0, width: 10, height: 10 },
+			{ left: 600, top: 340, width: 10, height: 10 },
+		];
+		anchors.forEach((el, i) => {
+			(el as any).getBoundingClientRect = () => rects[i];
+		});
+		expect(resolveDouyinViewingContext(doc)?.awemeId).toBe("222");
+	});
+
+	test("非 feed 陈列页无播放视频返回 null", () => {
+		expect(
+			resolveDouyinViewingContext(
+				anchorDoc("https://www.douyin.com/user/abc?showTab=like", [
+					"/video/1",
+					"/video/2",
+				]),
+			),
+		).toBeNull();
+	});
+});
+
+describe("extractDouyinAwemeInfo 音轨选择", () => {
+	test("默认原声轨优先，video 偏好切混合轨", () => {
+		const aweme = {
+			...AWEME,
+			video: {
+				...AWEME.video,
+				play_addr: {
+					url_list: ["https://v.douyin.com/mixed.mp4"],
+					data_size: 8000,
+				},
+			},
+		};
+		const auto = extractDouyinAwemeInfo(aweme);
+		expect(auto?.audioUrl).toBe(AWEME.music.play_url.url_list[0]);
+		expect(auto?.audioSource).toBe("music");
+		const switched = extractDouyinAwemeInfo(aweme, {
+			audioSource: "video",
+		});
+		expect(switched?.audioUrl).toBe("https://v.douyin.com/mixed.mp4");
+		expect(switched?.audioSource).toBe("video");
+	});
+
+	test("文案 hashtag 清洗生效", () => {
+		const info = extractDouyinAwemeInfo({
+			...AWEME,
+			desc: "#标签A 标题内容 #标签B",
+		});
+		expect(info?.description).toBe("＃标签A 标题内容 ＃标签B");
+		expect(info?.title).toBe("＃标签A 标题内容 ＃标签B");
 	});
 });

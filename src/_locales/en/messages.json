@@ -74,10 +74,10 @@
 	"transcribePanelButton": {
 		"message": "Transcribe with AI"
 	},
-		"transcribePanelStarting": {
+	"transcribePanelStarting": {
 		"message": "Starting…"
 	},
-"transcribePanelRunning": {
+	"transcribePanelRunning": {
 		"message": "Transcribing $1/$2 chunks…"
 	},
 	"transcribePanelDone": {
@@ -1047,5 +1047,29 @@
 	},
 	"version": {
 		"message": "Version"
+	},
+	"transcribePanelRedo": {
+		"message": "Retry (alt audio)"
+	},
+	"transcribePanelRedoHint": {
+		"message": "Retry with the video's mixed audio track when BGM was transcribed"
+	},
+	"transcribePanelDismiss": {
+		"message": "Hide notice for this page session"
+	},
+	"transcribeProviderLabel": {
+		"message": "Provider"
+	},
+	"transcribeProviderDescription": {
+		"message": "Transcription provider: OpenAI-compatible endpoints (SiliconFlow / Groq / custom) or Google Gemini; switching auto-fills endpoint and recommended model."
+	},
+	"transcribeClearCacheLabel": {
+		"message": "Transcription cache"
+	},
+	"transcribeClearCacheDescription": {
+		"message": "Finished transcripts live in browser local storage (chrome.storage.local, capped at 100 entries, oldest evicted first), never in your Obsidian vault."
+	},
+	"transcribeClearCacheButton": {
+		"message": "Clear all transcription cache"
 	}
 }

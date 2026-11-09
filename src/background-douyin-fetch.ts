@@ -169,7 +169,7 @@ export async function fetchDouyinFeedApiDirect(
 /** 转写用的抖音音频元数据（由视频页 content script 从页面数据解析）。 */
 export interface DouyinAwemeAudio {
 	awemeId: string;
-	/** 原声轨（music.play_url）优先，回退视频本身（play_addr，muxed mp4） */
+	/** 原声轨（music.play_url）优先，回退视频本身（play_addr， muxed mp4） */
 	audioUrl: string;
 	audioMime: string;
 	audioExt: string;
@@ -178,21 +178,27 @@ export interface DouyinAwemeAudio {
 	durationSec: number;
 	/** 热词上下文原料：标题/作者/简介 */
 	promptParts: string[];
+	/** 实际选中的音轨来源（music 原声 / video 混合轨），重转时据此切换 */
+	audioSource?: "music" | "video";
 }
 
 /**
  * 向视频页 content script 请求当前 aweme 的音频元数据。
  * 页面关闭/无响应时给出可读错误（转写宿主依赖视频页保持打开）。
+ * audioSource="video"：视频混合轨优先（music 为纯 BGM 曲目、转写出歌词
+ * 而非人声时的换轨重转）。
  */
 export async function fetchDouyinAwemeAudio(
 	tabId: number,
 	awemeId: string,
+	audioSource?: "video",
 ): Promise<DouyinAwemeAudio> {
 	let resp: any;
 	try {
 		resp = (await (globalThis as any).chrome?.tabs?.sendMessage?.(tabId, {
 			action: "getDouyinAwemeData",
 			awemeId,
+			audioSource,
 		})) as any;
 	} catch (error) {
 		throw new Error(

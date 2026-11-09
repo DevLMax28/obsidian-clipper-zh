@@ -1002,5 +1002,29 @@
 	},
 	"version": {
 		"message": "版本"
+	},
+	"transcribePanelRedo": {
+		"message": "換軌重轉"
+	},
+	"transcribePanelRedoHint": {
+		"message": "轉出的是背景音樂時，換視頻原聲混合軌重新轉寫"
+	},
+	"transcribePanelDismiss": {
+		"message": "關閉提示（本次頁面不再顯示）"
+	},
+	"transcribeProviderLabel": {
+		"message": "提供方"
+	},
+	"transcribeProviderDescription": {
+		"message": "轉寫提供方：OpenAI 相容端點（SiliconFlow / Groq / 自定義）或 Google Gemini，切換自動填入端點與推薦模型。"
+	},
+	"transcribeClearCacheLabel": {
+		"message": "轉寫緩存"
+	},
+	"transcribeClearCacheDescription": {
+		"message": "轉寫成品保存在瀏覽器本地（chrome.storage.local，上限 100 條，超出自動淘汰最舊），不佔用 Obsidian 庫。"
+	},
+	"transcribeClearCacheButton": {
+		"message": "清除全部轉寫緩存"
 	}
 }

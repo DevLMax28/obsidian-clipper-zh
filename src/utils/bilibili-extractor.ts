@@ -360,9 +360,22 @@ export async function extractBilibiliStructuredContent(
 		});
 
 	const chapters = normalizeBilibiliChapters(playerData?.view_points || []);
+	// 跟随播放器：探测用户实际选择的字幕（单语=所选轨；双语=主副两轨），
+	// 探测不到时回退默认语言优先级。剪藏结果应与用户所见一致。
+	const subtitleTracks = playerData?.subtitle?.subtitles || [];
+	const subtitleSelection = readBilibiliSubtitleSelection(doc, subtitleTracks);
 	const selectedTrack = selectBilibiliSubtitleTrack(
-		playerData?.subtitle?.subtitles || [],
+		subtitleTracks,
+		subtitleSelection,
 	);
+	const matchTrackByLan = (lan: string): BilibiliSubtitleTrack | null =>
+		subtitleTracks.find(
+			(track) =>
+				(track.lan || "") === lan || (track.lan_doc || "") === lan,
+		) ?? null;
+	const secondaryTrack = subtitleSelection?.minorLan
+		? matchTrackByLan(subtitleSelection.minorLan)
+		: null;
 	// 字幕文件拉取失败时降级为无字幕，避免整个提取失败丢掉简介与章节。
 	let subtitleData: BilibiliSubtitleResponse | null = null;
 	if (selectedTrack?.subtitle_url) {
@@ -378,6 +391,28 @@ export async function extractBilibiliStructuredContent(
 		}
 	}
 	let transcript = normalizeBilibiliTranscript(subtitleData?.body || []);
+	// 双语模式：拉副轨并按时间轴合并为"原文（译文）"，与用户所见一致
+	if (transcript.length && secondaryTrack?.subtitle_url) {
+		try {
+			const secondaryData = (await fetchBilibiliJson(
+				normalizeBilibiliSubtitleUrl(secondaryTrack.subtitle_url),
+			)) as BilibiliSubtitleResponse;
+			const secondaryTranscript = normalizeBilibiliTranscript(
+				secondaryData?.body || [],
+			);
+			if (secondaryTranscript.length) {
+				transcript = mergeBilingualTranscripts(
+					transcript,
+					secondaryTranscript,
+				);
+			}
+		} catch (error) {
+			logger.warn("Secondary subtitle fetch failed", {
+				url: secondaryTrack.subtitle_url,
+				error: String(error),
+			});
+		}
+	}
 	let transcriptImplausible = false;
 	if (
 		transcript.length > 0 &&
@@ -958,12 +993,25 @@ function normalizeBilibiliTranscript(
 }
 
 /**
- * 根据语言优先级选择最合适的字幕轨。
+ * 根据语言优先级选择最合适的字幕轨。有播放器侧选择（selection）时优先
+ * 跟随用户实际所选语言——剪藏应忠实于用户在播放器里看到的内容（如双语
+ * 模式选了"英语为主"），探测不到再走默认优先级。
  */
-function selectBilibiliSubtitleTrack(
+export function selectBilibiliSubtitleTrack(
 	tracks: BilibiliSubtitleTrack[],
+	selection?: BilibiliSubtitleSelection | null,
 ): BilibiliSubtitleTrack | null {
 	if (!tracks.length) return null;
+
+	if (selection?.majorLan) {
+		const wanted = selection.majorLan.toLowerCase();
+		const matched = tracks.find(
+			(track) =>
+				(track.lan || "").toLowerCase() === wanted ||
+				(track.lan_doc || "").toLowerCase() === wanted,
+		);
+		if (matched) return matched;
+	}
 
 	const scoreTrack = (track: BilibiliSubtitleTrack): number => {
 		const language =
@@ -985,6 +1033,121 @@ function selectBilibiliSubtitleTrack(
 			(left, right) => scoreTrack(right) - scoreTrack(left),
 		)[0] || null
 	);
+}
+
+/** 播放器侧的字幕选择探测结果（null=未探测到，走默认优先级）。 */
+export interface BilibiliSubtitleSelection {
+	/** 用户当前主字幕语言（lan 值） */
+	majorLan: string | null;
+	/** 双语模式副字幕语言；null=非双语或未知 */
+	minorLan: string | null;
+}
+
+function isZhSubtitleTrack(track: BilibiliSubtitleTrack): boolean {
+	return /zh|中文|汉语|简体/i.test(`${track.lan || ""}${track.lan_doc || ""}`);
+}
+
+/** 字幕 URL 的路径指纹（去协议/域名/查询，取末段文件名）：资源表匹配用。 */
+function subtitleUrlFingerprint(url: string | undefined): string {
+	if (!url) return "";
+	try {
+		const path = new URL(
+			url.startsWith("//") ? `https:${url}` : url,
+		).pathname;
+		const last = path.split("/").filter(Boolean).pop() || "";
+		return last.replace(/\.json$/i, "");
+	} catch {
+		return "";
+	}
+}
+
+/**
+ * 探测用户在播放器里实际选择的字幕。两级探测：
+ * 1) 播放器字幕菜单 DOM 的激活轨（主/副各自 data-lan，双语时副轨非空）
+ * 2) performance 资源表：播放器近期实际拉取过的字幕文件（双语模式两条轨
+ *    都会拉取；无需打开字幕菜单即可判定）
+ * 双轨被拉取但无法分辨主副时，按"外文为主、中文为辅"的常见双语形态处理。
+ */
+export function readBilibiliSubtitleSelection(
+	doc: Document,
+	tracks: BilibiliSubtitleTrack[],
+): BilibiliSubtitleSelection | null {
+	const activeLan = (container: string): string | null => {
+		const element = doc.querySelector(
+			`${container} .bpx-player-ctrl-subtitle-language-item.bpx-state-active`,
+		);
+		return element?.getAttribute("data-lan") || null;
+	};
+	const majorLan = activeLan(".bpx-player-ctrl-subtitle-major");
+	const minorLan = activeLan(".bpx-player-ctrl-subtitle-minor");
+	if (majorLan || minorLan) {
+		return { majorLan, minorLan };
+	}
+
+	const perf = (doc.defaultView as Window | null)?.performance;
+	const entries = perf?.getEntriesByType?.("resource") as
+		| Array<{ name: string; startTime: number }>
+		| undefined;
+	if (!entries?.length || !perf?.now) return null;
+	const horizonMs = perf.now() - 30 * 60 * 1000;
+	const fetched = tracks.filter((track) => {
+		const fingerprint = subtitleUrlFingerprint(track.subtitle_url);
+		if (!fingerprint) return false;
+		return entries.some(
+			(entry) =>
+				entry.startTime >= horizonMs && entry.name.includes(fingerprint),
+		);
+	});
+	const uniqueByLan: BilibiliSubtitleTrack[] = [];
+	for (const track of fetched) {
+		if (!uniqueByLan.some((existing) => existing.lan === track.lan)) {
+			uniqueByLan.push(track);
+		}
+	}
+	if (uniqueByLan.length >= 2) {
+		// 双语模式：默认外文为主、中文为辅（TED 类"原文为主"的常见选择）
+		const foreign = uniqueByLan.find((track) => !isZhSubtitleTrack(track));
+		const chinese = uniqueByLan.find((track) => isZhSubtitleTrack(track));
+		return {
+			majorLan: foreign?.lan ?? uniqueByLan[0].lan ?? null,
+			minorLan: chinese?.lan ?? null,
+		};
+	}
+	if (uniqueByLan.length === 1) {
+		return { majorLan: uniqueByLan[0].lan ?? null, minorLan: null };
+	}
+	return null;
+}
+
+/**
+ * 双语合并：主轨 cue 逐条与副轨按时间重叠配对（±1.5s 容差），合并为
+ * "原文（译文）"单行；副轨未配对内容按时间轴插回，不丢信息。
+ */
+export function mergeBilingualTranscripts(
+	primary: BilibiliTranscriptCue[],
+	secondary: BilibiliTranscriptCue[],
+): BilibiliTranscriptCue[] {
+	if (!primary.length) return secondary.map((cue) => ({ ...cue }));
+	if (!secondary.length) return primary.map((cue) => ({ ...cue }));
+	const used = new Set<number>();
+	const merged = primary.map((cue) => {
+		const index = secondary.findIndex(
+			(candidate, i) =>
+				!used.has(i) &&
+				candidate.from < cue.to + 1.5 &&
+				candidate.to > cue.from - 1.5,
+		);
+		if (index === -1) return { ...cue };
+		used.add(index);
+		return {
+			...cue,
+			content: `${cue.content}（${secondary[index].content}）`,
+		};
+	});
+	for (let index = 0; index < secondary.length; index += 1) {
+		if (!used.has(index)) merged.push({ ...secondary[index] });
+	}
+	return merged.sort((left, right) => left.from - right.from);
 }
 
 function groupTranscriptByChapters(

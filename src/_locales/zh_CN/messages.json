@@ -74,10 +74,10 @@
 	"transcribePanelButton": {
 		"message": "AI 转写字幕"
 	},
-		"transcribePanelStarting": {
+	"transcribePanelStarting": {
 		"message": "转写启动中…"
 	},
-"transcribePanelRunning": {
+	"transcribePanelRunning": {
 		"message": "转写中 $1/$2 块…"
 	},
 	"transcribePanelDone": {
@@ -1047,5 +1047,29 @@
 	},
 	"version": {
 		"message": "版本"
+	},
+	"transcribePanelRedo": {
+		"message": "换轨重转"
+	},
+	"transcribePanelRedoHint": {
+		"message": "转出的是背景音乐时，换视频原声混合轨重新转写"
+	},
+	"transcribePanelDismiss": {
+		"message": "关闭提示（本次页面不再显示）"
+	},
+	"transcribeProviderLabel": {
+		"message": "提供方"
+	},
+	"transcribeProviderDescription": {
+		"message": "转写提供方：OpenAI 兼容端点（SiliconFlow / Groq / 自定义）或 Google Gemini，切换自动填入端点与推荐模型。"
+	},
+	"transcribeClearCacheLabel": {
+		"message": "转写缓存"
+	},
+	"transcribeClearCacheDescription": {
+		"message": "转写成品保存在浏览器本地（chrome.storage.local，上限 100 条，超出自动淘汰最旧），不占用 Obsidian 库。"
+	},
+	"transcribeClearCacheButton": {
+		"message": "清除全部转写缓存"
 	}
 }

@@ -80,6 +80,12 @@ export interface TranscribeSettings {
 	apiKey: string;
 	model: string;
 	baseUrl: string;
+	/**
+	 * 转写提供方协议：openai=OpenAI 兼容 /v1/audio/transcriptions
+	 * （SiliconFlow、Groq、DeepInfra、whisper.cpp server 等，换 baseUrl 即用）；
+	 * gemini=Google generateContent + inlineData。缺省按 openai（历史配置兼容）。
+	 */
+	provider?: "openai" | "gemini";
 }
 
 /** AI 转写设置的默认值（storage 默认 / 路由兜底 / 设置页回填统一引用）。 */
@@ -88,6 +94,7 @@ export const DEFAULT_TRANSCRIBE_SETTINGS: TranscribeSettings = {
 	apiKey: "",
 	model: "Qwen/Qwen3-ASR-1.7B",
 	baseUrl: "https://api.siliconflow.cn",
+	provider: "openai",
 };
 
 export interface Settings {

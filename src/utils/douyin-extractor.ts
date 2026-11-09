@@ -32,7 +32,8 @@ export function isDouyinVideoUrl(url: string): boolean {
 		) {
 			return false;
 		}
-		return /^\/video\/(\d+)/.test(parsedUrl.pathname);
+		// 含 /share/video/{id} 分享短链形态（移动端落地/PC 直接打开）
+		return /^\/(?:share\/)?video\/\d+/.test(parsedUrl.pathname);
 	} catch {
 		return false;
 	}
@@ -83,11 +84,46 @@ export function hasPlayingDouyinVideo(doc: Document): boolean {
 
 export function parseDouyinUrl(url: string): { awemeId: string | null } {
 	try {
-		const match = new URL(url).pathname.match(/^\/video\/(\d+)/);
+		const match = new URL(url).pathname.match(
+			/^\/(?:share\/)?video\/(\d+)/,
+		);
 		return { awemeId: match?.[1] || null };
 	} catch {
 		return { awemeId: null };
 	}
+}
+
+/**
+ * 通用"正在观看单个视频"上下文：不按入口页分类（推荐/关注/精选 feed、搜索
+ * 结果页内播放、UP 主主页模态、分享链接落地、/video 详情页……这些场景的
+ * 共性都是"单个视频占据界面且页内播放"），而是按状态判定：
+ * 1) URL 路径 /video/{id}（含 /share/video/）
+ * 2) URL 参数 modal_id / aweme_id / gid（搜索、精选、主页的页内模态都会带）
+ * 3) 页面存在正在播放的大尺寸 video → 视口启发式定位当前条目
+ * 三级都失败 = 陈列页（无播放态），返回 null 交由上层给指引。
+ */
+export function resolveDouyinViewingContext(doc: Document): {
+	awemeId: string;
+} | null {
+	const fromPath = parseDouyinUrl(doc.URL).awemeId;
+	if (fromPath) return { awemeId: fromPath };
+	try {
+		const params = new URL(doc.URL).searchParams;
+		for (const key of ["modal_id", "aweme_id", "gid"]) {
+			const value = params.get(key) || "";
+			if (/^\d+$/.test(value)) return { awemeId: value };
+		}
+	} catch {
+		// URL 解析失败走 DOM 判定
+	}
+	// 视口启发式定位：沉浸式 feed 页（推荐/关注/精选）视频元素判定不可靠
+	// 时仍需工作（历史行为），其余页面（搜索网格/主页陈列）要求确有正在
+	// 播放的大 video 才认（陈列页的多视频网格不能当"正在观看"）。
+	if (isDouyinFeedUrl(doc.URL) || hasPlayingDouyinVideo(doc)) {
+		const heuristic = findCurrentFeedAwemeId(doc);
+		if (heuristic) return { awemeId: heuristic };
+	}
+	return null;
 }
 
 /**
@@ -151,6 +187,10 @@ export interface DouyinCaptionTrack {
 	lang: string;
 }
 
+/** 抖音音轨选择：auto=原声(music)优先（默认，体积小）；video=视频混合轨
+ * 优先（含人声+配乐的最终成品音，music 为纯 BGM 曲目时换轨重转用）。 */
+export type DouyinAudioSourcePreference = "auto" | "video";
+
 export interface DouyinAwemeInfo {
 	awemeId: string;
 	title: string;
@@ -165,6 +205,20 @@ export interface DouyinAwemeInfo {
 	audioMime: string;
 	audioExt: string;
 	audioSizeBytes: number;
+	/** 实际选中的音轨来源，重转时据此切换 */
+	audioSource: "music" | "video";
+}
+
+/**
+ * 抖音文案中的 #话题 半角井号转全角（＃）：Obsidian 会把正文 #xxx 识别为
+ * 标签，图集/视频文案普遍带多个话题词，直接入库会污染 vault 标签体系。
+ * 保留文本信息只转字形，不做删除。
+ */
+export function sanitizeDouyinHashtags(text: string): string {
+	return text.replace(
+		/(^|[\s(（【\[{>])#([\p{L}\p{N}_][\p{L}\p{N}_\-]*)/gu,
+		"$1＃$2",
+	);
 }
 
 function firstUrl(urlList: any): string {
@@ -180,15 +234,21 @@ function firstUrl(urlList: any): string {
  * 字幕轨：video.cla_info.caption_infos（AI 字幕 WebVTT），兼容
  * video.subtitle_infos；音频：music.play_url（原声）优先，回退 play_addr。
  */
-export function extractDouyinAwemeInfo(aweme: any): DouyinAwemeInfo | null {
+export function extractDouyinAwemeInfo(
+	aweme: any,
+	options?: { audioSource?: DouyinAudioSourcePreference },
+): DouyinAwemeInfo | null {
 	if (!aweme || !aweme.aweme_id) return null;
 	const video = aweme.video || {};
-	const desc = String(aweme.desc || "").trim();
+	const desc = sanitizeDouyinHashtags(String(aweme.desc || "").trim());
 	const musicUrl = firstUrl(aweme.music?.play_url?.url_list);
 	const playUrl =
 		firstUrl(video.play_addr?.url_list) ||
 		firstUrl(video.download_addr?.url_list);
-	const useMusic = Boolean(musicUrl);
+	// auto：原声轨优先（体积小）；video：混合轨优先（music 是纯 BGM 曲目时
+	// 转写会拿到歌词/配乐而非人声，重转换轨）。各自回退到另一方。
+	const preferVideo = options?.audioSource === "video";
+	const useMusic = preferVideo ? !playUrl : Boolean(musicUrl);
 
 	const captions: DouyinCaptionTrack[] = [];
 	const captionInfos = video.cla_info?.caption_infos;
@@ -225,12 +285,16 @@ export function extractDouyinAwemeInfo(aweme: any): DouyinAwemeInfo | null {
 		// XHR 补齐），据 !playUrl 判图集会把普通长视频误判成图集（历史 bug）
 		isImageAlbum: Array.isArray(aweme.images) && aweme.images.length > 0,
 		captions,
-		audioUrl: musicUrl || playUrl,
+		audioUrl: useMusic ? musicUrl : playUrl,
 		audioMime: useMusic ? "audio/mpeg" : "audio/mp4",
 		audioExt: useMusic ? "mp3" : "m4a",
 		audioSizeBytes:
-			Number(musicUrl ? aweme.music?.play_url?.size : video.play_addr?.data_size) ||
-			0,
+			Number(
+				useMusic
+					? aweme.music?.play_url?.size
+					: video.play_addr?.data_size,
+			) || 0,
+		audioSource: useMusic ? "music" : "video",
 	};
 }
 
@@ -602,10 +666,10 @@ function buildDouyinFallbackContent(
 }
 
 /**
- * 从当前文档提取抖音结构化内容。页面分支：
- * - /video/{id}：详情页，完整提取（字幕轨 → AI 转写缓存 → 需转写标记）
- * - feed 页（推荐/关注/发现）：提取当前正在观看的视频（DOM 视口启发式定位）
- * - 其余站内页（用户主页/收藏/搜索等陈列页）：最小兜底，指引打开详情页
+ * 从当前文档提取抖音结构化内容。页面判定不按入口分类（推荐 feed/搜索页
+ * 内播放/主页模态/分享落地/详情页同构），统一走 resolveDouyinViewingContext
+ * 的"正在观看单个视频"状态判定：解析到当前视频则完整提取（字幕轨 → AI
+ * 转写缓存 → 需转写标记），解析不到（陈列页/无播放态）给最小兜底指引。
  * 所有分支都返回非 null——抖音站内剪藏主体永不回退到 defuddle 全页解析。
  */
 export async function extractDouyinStructuredContent(
@@ -615,47 +679,14 @@ export async function extractDouyinStructuredContent(
 		return null;
 	}
 
-	let awemeId = "";
-	if (isDouyinVideoUrl(doc.URL)) {
-		awemeId = parseDouyinUrl(doc.URL).awemeId || "";
-	} else if (isDouyinUserUrl(doc.URL)) {
-		// UP 主主页：页内模态播放时提取正在观看的视频（URL 的 modal_id 或
-		// 视口启发式定位）；纯网格陈列状态不给提取（无明确主视频）
-		if (!hasPlayingDouyinVideo(doc)) {
-			return buildDouyinFallbackContent(
-				doc,
-				"抖音陈列页（主页/收藏/搜索）不支持字幕剪藏：请打开视频详情页后再剪藏",
-			);
-		}
-		try {
-			awemeId = new URL(doc.URL).searchParams.get("modal_id") || "";
-		} catch {
-			awemeId = "";
-		}
-		if (!awemeId) {
-			awemeId = findCurrentFeedAwemeId(doc) || "";
-		}
-		if (!awemeId) {
-			return buildDouyinFallbackContent(
-				doc,
-				"主页当前播放的视频未能定位：请点击视频标题进入详情页后剪藏",
-			);
-		}
-	} else if (isDouyinFeedUrl(doc.URL)) {
-		awemeId = findCurrentFeedAwemeId(doc) || "";
-		if (!awemeId) {
-			logger.info("Feed page without resolvable current aweme");
-			return buildDouyinFallbackContent(
-				doc,
-				"推荐流当前视频未能定位：请点击视频标题进入详情页后剪藏",
-			);
-		}
-	} else {
+	const context = resolveDouyinViewingContext(doc);
+	if (!context) {
 		return buildDouyinFallbackContent(
 			doc,
-			"抖音陈列页（主页/收藏/搜索）不支持字幕剪藏：请打开视频详情页后再剪藏",
+			"当前页面没有正在播放的视频：请播放要剪藏的视频后再试（陈列页请先点开某个视频）",
 		);
 	}
+	const awemeId = context.awemeId;
 	if (!awemeId) {
 		return buildDouyinFallbackContent(
 			doc,
@@ -775,11 +806,13 @@ export async function extractDouyinStructuredContent(
 
 /**
  * 响应 background 的转写元数据请求：当前视频的音频地址与热词原料。
- * 音频选原声轨（music.play_url）优先——体积小且通常含完整人声。
+ * audioSource="auto"：原声轨（music.play_url）优先——体积小且通常含完整人声；
+ * ="video"：混合轨优先——music 为纯 BGM 曲目时（转写出歌词而非人声）换轨重转。
  */
 export async function collectDouyinAwemeAudio(
 	doc: Document,
 	awemeId: string,
+	options?: { audioSource?: DouyinAudioSourcePreference },
 ): Promise<{
 	awemeId: string;
 	audioUrl: string;
@@ -788,9 +821,12 @@ export async function collectDouyinAwemeAudio(
 	sizeBytes: number;
 	durationSec: number;
 	promptParts: string[];
+	audioSource: "music" | "video";
 } | null> {
 	const aweme = await resolveDouyinAweme(doc, awemeId);
-	const info = aweme ? extractDouyinAwemeInfo(aweme) : null;
+	const info = aweme
+		? extractDouyinAwemeInfo(aweme, { audioSource: options?.audioSource })
+		: null;
 	if (!info) return null;
 	return {
 		awemeId: info.awemeId,
@@ -800,5 +836,6 @@ export async function collectDouyinAwemeAudio(
 		sizeBytes: info.audioSizeBytes,
 		durationSec: info.durationMs / 1000,
 		promptParts: [info.title, info.author, info.description.slice(0, 200)],
+		audioSource: info.audioSource,
 	};
 }

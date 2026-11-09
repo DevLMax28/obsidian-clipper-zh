@@ -3,9 +3,11 @@ import {
 	assembleTranscript,
 	buildPromptContext,
 	isOversizeMessageError,
+	pickStaleTranscriptCacheKeys,
 	sanitizeAsrText,
 	startTranscribeTask,
 	TranscribeHostLostError,
+	VOICE_ONLY_HINT,
 	type TranscribeTaskState,
 } from "./background-transcribe";
 
@@ -118,7 +120,14 @@ describe("buildPromptContext", () => {
 			["标题", "标题", "UP主", "  ".repeat(10) + "简介"],
 			10,
 		);
-		expect(out).toBe("标题；UP主；简介".slice(0, 10));
+		// 热词上下文末尾固定拼接人声引导（Qwen3-ASR prompt token 注入抑制 BGM）
+		expect(out).toBe(
+			"标题；UP主；简介".slice(0, 10) + "；" + VOICE_ONLY_HINT,
+		);
+	});
+
+	test("empty parts still carry the voice-only hint", () => {
+		expect(buildPromptContext(["", null])).toBe(VOICE_ONLY_HINT);
 	});
 });
 
@@ -832,5 +841,31 @@ describe("startTranscribeTask (douyin)", () => {
 		const final = store.get("transcribeTask:BV1x:2");
 		expect(final.status).toBe("done");
 		expect(final.chunkPlan.length).toBeGreaterThan(0);
+	});
+});
+
+describe("pickStaleTranscriptCacheKeys", () => {
+	test("只处理转写缓存键，保留最新 N 条淘汰更旧者", () => {
+		const entries = [
+			{ key: "dyTranscript:1", createdAt: 100 },
+			{ key: "biliTranscript:B1:1", createdAt: 300 },
+			{ key: "other:noise", createdAt: 999 },
+			{ key: "dyTranscript:2", createdAt: 200 },
+			{ key: "biliTranscript:B2:1", createdAt: 50 },
+		];
+		// 保留 2 条最新（300/200），淘汰 100/50；noise 键不参与
+		expect(pickStaleTranscriptCacheKeys(entries, 2).sort()).toEqual([
+			"biliTranscript:B2:1",
+			"dyTranscript:1",
+		]);
+	});
+
+	test("未超上限返回空", () => {
+		expect(
+			pickStaleTranscriptCacheKeys(
+				[{ key: "dyTranscript:1", createdAt: 1 }],
+				100,
+			),
+		).toEqual([]);
 	});
 });

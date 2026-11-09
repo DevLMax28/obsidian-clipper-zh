@@ -1,5 +1,10 @@
 import { describe, expect, test, vi } from "vitest";
-import { transcribeAudioBlob } from "./transcribe-client";
+import {
+	arrayBufferToBase64,
+	buildGeminiRequestBody,
+	parseGeminiResponse,
+	transcribeAudioBlob,
+} from "./transcribe-client";
 
 const SETTINGS = {
 	enabled: true,
@@ -187,6 +192,75 @@ describe("transcribeAudioBlob", () => {
 			),
 		).rejects.toThrow("API Key 无效或余额不足");
 		expect(fetchMock).toHaveBeenCalledTimes(1);
+		vi.unstubAllGlobals();
+	});
+});
+
+describe("Gemini provider helpers", () => {
+	test("arrayBufferToBase64 known vector", async () => {
+		
+		const encoder = new TextEncoder();
+		expect(arrayBufferToBase64(encoder.encode("hello").buffer)).toBe(
+			"aGVsbG8=",
+		);
+	});
+
+	test("buildGeminiRequestBody: prompt part + inline audio part", async () => {
+		
+		const body = JSON.parse(
+			buildGeminiRequestBody(
+				new Uint8Array([1, 2, 3]).buffer,
+				"audio/wav",
+				"热词上下文",
+			),
+		);
+		expect(body.contents[0].role).toBe("user");
+		expect(body.contents[0].parts).toHaveLength(2);
+		expect(body.contents[0].parts[0].text).toContain("热词上下文");
+		expect(body.contents[0].parts[1].inline_data).toEqual({
+			mime_type: "audio/wav",
+			data: "AQID",
+		});
+		expect(body.generationConfig.audioTranscriptionConfig).toEqual({});
+	});
+
+	test("parseGeminiResponse concatenates text parts", async () => {
+		
+		expect(
+			parseGeminiResponse({
+				candidates: [
+					{ content: { parts: [{ text: "Hello " }, { text: "world" }] } },
+				],
+			}),
+		).toBe("Hello world");
+		expect(parseGeminiResponse({})).toBe("");
+	});
+
+	test("provider=gemini 走 generateContent 端点", async () => {
+		
+		const fetchMock = vi.fn(async () =>
+			jsonResponse({
+				candidates: [{ content: { parts: [{ text: "gemini text" }] } }],
+			}),
+		);
+		vi.stubGlobal("fetch", fetchMock);
+		const text = await transcribeAudioBlob(
+			new Uint8Array([1]).buffer,
+			"audio/wav",
+			"chunk.wav",
+			{
+				...SETTINGS,
+				provider: "gemini",
+				baseUrl: "https://generativelanguage.googleapis.com",
+				model: "gemini-2.0-flash",
+			},
+		);
+		expect(text).toBe("gemini text");
+		const [url, init] = fetchMock.mock.calls[0] as unknown as [string, any];
+		expect(String(url)).toContain(
+			"/v1beta/models/gemini-2.0-flash:generateContent",
+		);
+		expect((init as any).headers["x-goog-api-key"]).toBe("sk-test");
 		vi.unstubAllGlobals();
 	});
 });

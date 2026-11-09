@@ -25,8 +25,7 @@ import {
 	collectDouyinAwemeAudio,
 	extractDouyinStructuredContent,
 	isDouyinSiteUrl,
-	isDouyinVideoUrl,
-	parseDouyinUrl,
+	resolveDouyinViewingContext,
 } from "./utils/douyin-extractor";
 import {
 	extractFeishuStructuredContent,
@@ -391,7 +390,10 @@ declare global {
 					});
 					return true;
 				}
-				collectDouyinAwemeAudio(document, awemeId)
+				collectDouyinAwemeAudio(document, awemeId, {
+					audioSource:
+						request.audioSource === "video" ? "video" : "auto",
+				})
 					.then((aweme) => {
 						if (!aweme?.audioUrl) {
 							sendResponse({
@@ -1022,6 +1024,8 @@ declare global {
  * 无字幕视频自动探测：视频页稳定后跑一次提取器（与剪藏同链路），
  * "需 AI 转写"标记无需先剪藏即写入，浮层按钮自动出现。
  * 每个 bvid/awemeId 每页面生命周期只探测一次，接口代价与一次剪藏相当。
+ * 抖音侧不按入口页分类：任意站内页（搜索/主页模态/分享落地/feed/详情）
+ * 只要 resolveDouyinViewingContext 判定出"正在观看单个视频"即探测。
  */
 function scheduleTranscribeAutoProbe(): void {
 	const probed = new Set<string>();
@@ -1036,10 +1040,10 @@ function scheduleTranscribeAutoProbe(): void {
 				void extractBilibiliStructuredContent(document).catch(() => {
 					// 探测失败静默：剪藏时还会再走完整链路
 				});
-			} else if (isDouyinVideoUrl(location.href)) {
-				const { awemeId } = parseDouyinUrl(location.href);
-				if (!awemeId || probed.has(awemeId)) return;
-				probed.add(awemeId);
+			} else if (isDouyinSiteUrl(location.href)) {
+				const context = resolveDouyinViewingContext(document);
+				if (!context || probed.has(context.awemeId)) return;
+				probed.add(context.awemeId);
 				void extractDouyinStructuredContent(document).catch(() => {
 					// 同上
 				});
@@ -1059,7 +1063,7 @@ function scheduleTranscribeAutoProbe(): void {
 		lastHref = location.href;
 		if (
 			isBilibiliVideoUrl(location.href) ||
-			isDouyinVideoUrl(location.href)
+			isDouyinSiteUrl(location.href)
 		) {
 			schedule();
 		}

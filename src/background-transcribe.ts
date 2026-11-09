@@ -216,7 +216,11 @@ export function sanitizeAsrText(text: string): string {
 /**
  * 由标题/作者/简介构建 ASR 热词上下文（Qwen3-ASR contextual prompting）。
  * 控制在 cap 内：提示过长会把提示内容幻觉进正文。
+ * 追加固定人声引导：ASR 的 context/hotwords 与音频走同一解码路径（prompt
+ * token 注入），指令性文本可抑制把 BGM/配乐歌词当作转写目标。
  */
+export const VOICE_ONLY_HINT = "仅转写人声语音，忽略背景音乐与歌声";
+
 export function buildPromptContext(
 	parts: Array<string | undefined | null>,
 	cap = 300,
@@ -232,7 +236,8 @@ export function buildPromptContext(
 		seen.add(text);
 		lines.push(text);
 	}
-	return lines.join("；").slice(0, cap);
+	const context = lines.join("；").slice(0, cap);
+	return context ? `${context}；${VOICE_ONLY_HINT}` : VOICE_ONLY_HINT;
 }
 
 /** 断点续传重解码时，按时间戳匹配回填已完成细块的文本。 */
@@ -594,7 +599,11 @@ function createBilibiliSource(
 
 /** 抖音音频源：页面数据取原声/播放地址 → 整段单块下载。 */
 function createDouyinSource(
-	input: { awemeId: string; tabId: number },
+	input: {
+		awemeId: string;
+		tabId: number;
+		audioSource?: "auto" | "video";
+	},
 	deps: TaskDeps,
 ): TranscribeAudioSource {
 	const fetchAweme = deps.fetchDouyinAweme ?? fetchDouyinAwemeAudio;
@@ -611,7 +620,11 @@ function createDouyinSource(
 		fallbackMime: "audio/mpeg",
 		fallbackExt: "mp3",
 		async planBlocks() {
-			const aweme = await fetchAweme(input.tabId, input.awemeId);
+			const aweme = await fetchAweme(
+				input.tabId,
+				input.awemeId,
+				input.audioSource === "video" ? "video" : undefined,
+			);
 			if (aweme.durationSec > DOUYIN_DURATION_LIMIT_SEC) {
 				throw new Error(
 					`视频时长 ${Math.round(aweme.durationSec / 60)} 分钟，超过抖音转写上限（约 20 分钟）`,
@@ -639,7 +652,11 @@ function createDouyinSource(
 			// tab 已死时保持旧 URL——引擎首个解码请求会以宿主丢失暂停并给出
 			// 可读提示，而非在恢复阶段裸抛）
 			try {
-				const aweme = await fetchAweme(input.tabId, input.awemeId);
+				const aweme = await fetchAweme(
+					input.tabId,
+					input.awemeId,
+					input.audioSource === "video" ? "video" : undefined,
+				);
 				source.audioUrl = aweme.audioUrl;
 			} catch (error) {
 				logger.warn("Douyin url refresh failed", {
@@ -788,6 +805,91 @@ export async function getTranscribeTaskStatus(
 		}
 	}
 	return null;
+}
+
+/** 转写成品缓存的保留上限（LRU：超过按 createdAt 淘汰最旧，防止
+ * chrome.storage.local 无限膨胀——转写文本本身很小，上限只作护栏）。 */
+const TRANSCRIPT_CACHE_KEEP = 100;
+const TRANSCRIPT_CACHE_PREFIXES = ["dyTranscript:", "biliTranscript:"];
+
+/** 纯函数：从 (key, createdAt) 全量记录中选出应淘汰的键（按时间新→旧保留）。 */
+export function pickStaleTranscriptCacheKeys(
+	entries: Array<{ key: string; createdAt: number }>,
+	keep = TRANSCRIPT_CACHE_KEEP,
+): string[] {
+	const transcriptEntries = entries.filter(({ key }) =>
+		TRANSCRIPT_CACHE_PREFIXES.some((prefix) => key.startsWith(prefix)),
+	);
+	if (transcriptEntries.length <= keep) return [];
+	return transcriptEntries
+		.sort((left, right) => right.createdAt - left.createdAt)
+		.slice(keep)
+		.map(({ key }) => key);
+}
+
+/**
+ * 清除转写缓存：targetKey 为空 = 全部（设置页"清除全部"）；否则按目标清
+ * （dy:{awemeId} 精确 / bvid 清全部分P）。任务状态一并清（下次轮询回到
+ * "无任务"），"需转写"标记保留——重转入口据此继续显示。
+ * 返回删除的键数量。
+ */
+export async function clearTranscribeCaches(
+	targetKey: string,
+): Promise<number> {
+	const session = (globalThis as any).chrome?.storage?.session;
+	const local = (globalThis as any).chrome?.storage?.local;
+	let removed = 0;
+	if (session) {
+		const all = (await session.get(null)) as Record<string, unknown>;
+		const taskPrefix = `transcribeTask:${targetKey}`;
+		const taskKeys = Object.keys(all ?? {}).filter((key) =>
+			targetKey
+				? key === taskPrefix || key.startsWith(`${taskPrefix}:`)
+				: key.startsWith("transcribeTask:"),
+		);
+		if (taskKeys.length) {
+			await session.remove(taskKeys);
+			removed += taskKeys.length;
+		}
+	}
+	if (local) {
+		const all = (await local.get(null)) as Record<string, unknown>;
+		const cachePrefix = targetKey.startsWith("dy:")
+			? `dyTranscript:${targetKey.slice(3)}`
+			: targetKey
+				? `biliTranscript:${targetKey.split(":")[0]}:`
+				: "";
+		const cacheKeys = Object.keys(all ?? {}).filter((key) =>
+			cachePrefix
+				? key.startsWith(cachePrefix)
+				: TRANSCRIPT_CACHE_PREFIXES.some((prefix) =>
+						key.startsWith(prefix),
+					),
+		);
+		if (cacheKeys.length) {
+			await local.remove(cacheKeys);
+			removed += cacheKeys.length;
+		}
+	}
+	return removed;
+}
+
+/** 写入成品缓存后调用：LRU 淘汰超额旧缓存（失败静默，不影响主流程）。 */
+async function pruneTranscriptCaches(): Promise<void> {
+	try {
+		const local = (globalThis as any).chrome?.storage?.local;
+		if (!local) return;
+		const all = (await local.get(null)) as Record<string, any>;
+		const stale = pickStaleTranscriptCacheKeys(
+			Object.entries(all ?? {}).map(([key, value]) => ({
+				key,
+				createdAt: Number(value?.createdAt) || 0,
+			})),
+		);
+		if (stale.length) await local.remove(stale);
+	} catch {
+		// 清理失败不影响转写主流程
+	}
 }
 
 /**
@@ -1255,6 +1357,7 @@ async function runTranscribeEngine(
 		segments: assembleTranscript(state),
 		createdAt: Date.now(),
 	});
+	await pruneTranscriptCaches();
 	(globalThis as any).chrome?.alarms?.clear("transcribe-heartbeat");
 	await (globalThis as any).chrome?.storage?.session?.remove(heartbeatKey);
 	const failedCount = state.blockResults.reduce(
@@ -1290,6 +1393,8 @@ export type StartTranscribeInput =
 			awemeId: string;
 			tabId: number;
 			settings: TranscribeSettings;
+			/** 音轨选择：缺省 auto（music 原声优先）；video=混合轨（BGM 换轨重转） */
+			audioSource?: "auto" | "video";
 	  };
 
 export async function startTranscribeTask(

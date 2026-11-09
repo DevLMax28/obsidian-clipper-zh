@@ -9,6 +9,7 @@ import { TextHighlightData } from "./utils/highlighter";
 import { debounce } from "./utils/debounce";
 import { Settings, DEFAULT_TRANSCRIBE_SETTINGS } from "./types/types";
 import {
+	clearTranscribeCaches,
 	getTranscribeTaskStatus,
 	resumeInterruptedTranscribe,
 	startTranscribeTask,
@@ -576,6 +577,8 @@ browser.runtime.onMessage.addListener(
 					page?: number;
 					durationSec?: number;
 					awemeId?: string;
+					/** 抖音音轨选择：video=视频混合轨（music 轨转出 BGM 时换轨重转） */
+					audioSource?: "auto" | "video";
 				};
 				// 转写是分钟级长任务：先同步校验并立即应答（消息通道撑不了几分钟），
 				// 任务本身 fire-and-forget，进度经状态轮询、结果经通知送达。
@@ -587,7 +590,7 @@ browser.runtime.onMessage.addListener(
 					if (!transcribeSettings.apiKey) {
 						sendResponse({
 							success: false,
-							error: "未配置 SiliconFlow API Key，请到设置 → AI 转写中填写",
+							error: "未配置 AI 转写 API Key，请到设置 → AI 转写中填写",
 						});
 						return;
 					}
@@ -595,12 +598,13 @@ browser.runtime.onMessage.addListener(
 					// cid 未知时由编排层自行经 view API 解析（含多 P 按 page 匹配）
 					await startTranscribeTask(
 						isDouyin
-							? {
-									platform: "douyin",
-									awemeId: transcribeRequest.awemeId || "",
-									tabId: sender.tab?.id ?? -1,
-									settings: transcribeSettings,
-								}
+						? {
+								platform: "douyin",
+								awemeId: transcribeRequest.awemeId || "",
+								tabId: sender.tab?.id ?? -1,
+								settings: transcribeSettings,
+								audioSource: transcribeRequest.audioSource,
+							}
 							: {
 									platform: "bilibili",
 									bvid: transcribeRequest.bvid || "",
@@ -643,20 +647,48 @@ browser.runtime.onMessage.addListener(
 										// init 期间（chunkPlan 未就绪）浮层显示"启动中"
 										starting: !state.chunkPlan?.length,
 									}
-								: { success: true, status: null },
-						);
-					})
-					.catch((error) => {
-						sendResponse({
-							success: false,
-							error:
-								error instanceof Error
-									? error.message
-									: String(error),
+									: { success: true, status: null },
+							);
+						})
+						.catch((error) => {
+							sendResponse({
+								success: false,
+								error:
+									error instanceof Error
+										? error.message
+										: String(error),
+							});
 						});
-					});
-				return true;
-			}
+					return true;
+				}
+
+				if (
+					typedRequest.action === "clearTranscribeCache" ||
+					typedRequest.action === "clearAllTranscribeCache"
+				) {
+					const clearRequest = typedRequest as {
+						action: string;
+						targetKey?: string;
+					};
+					const isClearAll =
+						clearRequest.action === "clearAllTranscribeCache";
+					clearTranscribeCaches(
+						isClearAll ? "" : clearRequest.targetKey || "",
+					)
+						.then((removed) => {
+							sendResponse({ success: true, removed });
+						})
+						.catch((error) => {
+							sendResponse({
+								success: false,
+								error:
+									error instanceof Error
+										? error.message
+										: String(error),
+							});
+						});
+					return true;
+				}
 
 			if (
 				typedRequest.action === "fetchDouyinCaption" &&
@@ -1753,6 +1785,8 @@ browser.runtime.onMessage.addListener(
 				typedRequest.action === "startBilibiliTranscribe" ||
 				typedRequest.action === "startDouyinTranscribe" ||
 				typedRequest.action === "getTranscribeStatus" ||
+				typedRequest.action === "clearTranscribeCache" ||
+				typedRequest.action === "clearAllTranscribeCache" ||
 				typedRequest.action === "fetchDouyinCaption" ||
 				typedRequest.action === "fetchDouyinFeedApi" ||
 				typedRequest.action === "fetchDouyinBridgeData" ||

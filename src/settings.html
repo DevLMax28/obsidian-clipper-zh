@@ -1408,21 +1408,29 @@
 											data-i18n="transcribeModelLabel"
 											>Model</label
 										>
-										<select id="transcribe-model">
+										<input
+											type="text"
+											id="transcribe-model"
+											list="transcribe-model-options"
+											autocomplete="off"
+										/>
+										<datalist id="transcribe-model-options">
 											<option value="Qwen/Qwen3-ASR-1.7B">
-												Qwen3-ASR-1.7B（推荐，约¥0.81/小时）
+												Qwen3-ASR-1.7B（SiliconFlow，约¥0.81/小时）
 											</option>
-											<option
-												value="FunAudioLLM/SenseVoiceSmall"
-											>
-												SenseVoiceSmall（免费，质量一般）
+											<option value="FunAudioLLM/SenseVoiceSmall">
+												SenseVoiceSmall（SiliconFlow，免费，质量一般）
 											</option>
-											<option
-												value="XingChenAGI/XingChenASR-V3.2-Ultra"
-											>
-												XingChenASR Ultra
+											<option value="XingChenAGI/XingChenASR-V3.2-Ultra">
+												XingChenASR Ultra（SiliconFlow）
 											</option>
-										</select>
+											<option value="whisper-large-v3-turbo">
+												whisper-large-v3-turbo（Groq）
+											</option>
+											<option value="gemini-2.0-flash">
+												gemini-2.0-flash（Gemini）
+											</option>
+										</datalist>
 									</div>
 									<div class="setting-item">
 										<label
@@ -1440,6 +1448,66 @@
 											type="text"
 											id="transcribe-base-url"
 										/>
+									</div>
+									<div class="setting-item">
+										<label
+											for="transcribe-provider"
+											data-i18n="transcribeProviderLabel"
+											>Provider</label
+										>
+										<div
+											class="setting-item-description"
+											data-i18n="transcribeProviderDescription"
+										>
+											转写提供方：OpenAI 兼容端点
+											（SiliconFlow / Groq / 自定义）或
+											Google Gemini，切换自动填入端点与推荐模型。
+										</div>
+										<select id="transcribe-provider">
+											<option
+												value="openai|https://api.siliconflow.cn|Qwen/Qwen3-ASR-1.7B"
+											>
+												SiliconFlow（国内直连）
+											</option>
+											<option
+												value="openai|https://api.groq.com/openai|whisper-large-v3-turbo"
+											>
+												Groq（Whisper，海外）
+											</option>
+											<option
+												value="openai|custom|"
+											>
+												自定义 OpenAI 兼容端点
+											</option>
+											<option
+												value="gemini|https://generativelanguage.googleapis.com|gemini-2.0-flash"
+											>
+												Google Gemini
+											</option>
+										</select>
+									</div>
+									<div class="setting-item">
+										<label
+											for="transcribe-clear-cache"
+											data-i18n="transcribeClearCacheLabel"
+											>转写缓存</label
+										>
+										<div
+											class="setting-item-description"
+											data-i18n="transcribeClearCacheDescription"
+										>
+											转写成品保存在浏览器本地
+											（chrome.storage.local，上限 100
+											条，超出自动淘汰最旧），不占用 Obsidian 库。
+										</div>
+										<button
+											type="button"
+											class="mod-cta"
+											id="transcribe-clear-cache"
+											data-i18n="transcribeClearCacheButton"
+										>
+											清除全部转写缓存
+										</button>
 									</div>
 								</div>
 							</div>
