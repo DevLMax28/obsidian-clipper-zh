@@ -3,11 +3,17 @@
  *
  * SPA 导航（feed → 视频页）时，详情数据由页面自身经 XHR/fetch 获取且带
  * a_bogus 签名——扩展侧无法自行构造该签名。此桥只做"记录"：拦截页面自己
- * 发出的 aweme detail/feed 接口响应，把 aweme JSON 缓存在
- * window.__ocClipperDyBridge，扩展经 chrome.scripting.executeScript(world:MAIN)
- * 读取。不发请求、不改请求，签名完全由页面完成。
+ * 发出的接口响应，把 aweme JSON 缓存在 window.__ocClipperDyBridge，扩展经
+ * chrome.scripting.executeScript(world:MAIN) 读取。不发请求、不改请求，
+ * 签名完全由页面完成。
+ *
+ * 拦截策略（内容特征，非 URL/形状枚举）：抖音的端点形状穷举不过来——
+ * 详情/列表/搜索 item/综合搜索/群聊消息各有一种嵌套，且会持续迁移。
+ * 通用做法：静态资源外的响应先做廉价文本预判（含 "aweme_id" 字段名才
+ * 可能携带视频数据），命中才 JSON.parse + 递归收集（utils/aweme-shapes）。
+ * 覆盖任何已知/未知入口（搜索列表模态、群聊分享、未来新端点）。
  */
-import { collectAwemesFromJson } from "./utils/aweme-shapes";
+import { collectAwemesFromJson, mayContainAwemes } from "./utils/aweme-shapes";
 
 (function () {
 	const win = window as any;
@@ -18,14 +24,13 @@ import { collectAwemesFromJson } from "./utils/aweme-shapes";
 	const store = win.__ocClipperDyBridge ?? { byId: {} };
 	win.__ocClipperDyBridge = store;
 
-	// 按 URL 前缀粗筛 + 按响应形状吸收（形状枚举见 utils/aweme-shapes：
-	// 详情/列表/搜索 data[].aweme_info 等）。实测 PC 端：详情走
-	// /aweme/v1/web/aweme/detail/，推荐流走 /aweme/v2/web/module/feed/（v2！），
-	// 用户作品走 /aweme/v1/web/aweme/post/，搜索走 /aweme/v1/web/search/item/。
-	// 前缀放宽到 v1/v2 全量，避免抖音端点迁移再次漏捕。
-	const isAwemeApiUrl = (url: unknown): boolean =>
+	const STATIC_ASSET_PATTERN =
+		/\.(js|css|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|mp4|m4s|ts|mpd|m3u8|wasm)(\?|$)/i;
+	/** 静态资源/媒体分片不值得预判，其余响应都可能携带 aweme 数据。 */
+	const isCandidateUrl = (url: unknown): boolean =>
 		typeof url === "string" &&
-		(url.includes("/aweme/v1/web/") || url.includes("/aweme/v2/web/"));
+		url !== "" &&
+		!STATIC_ASSET_PATTERN.test(url.split("?")[0]);
 
 	const absorb = (json: any): void => {
 		try {
@@ -53,6 +58,7 @@ import { collectAwemesFromJson } from "./utils/aweme-shapes";
 
 	const absorbText = (text: string): void => {
 		try {
+			if (!mayContainAwemes(text)) return;
 			absorb(JSON.parse(text));
 		} catch {
 			// 非 JSON（流式分片等）忽略
@@ -68,7 +74,7 @@ import { collectAwemesFromJson } from "./utils/aweme-shapes";
 					typeof args[0] === "string"
 						? args[0]
 						: (args[0]?.url as string | undefined) || "";
-				if (isAwemeApiUrl(url)) {
+				if (isCandidateUrl(url)) {
 					response
 						.clone()
 						.text()
@@ -96,10 +102,17 @@ import { collectAwemesFromJson } from "./utils/aweme-shapes";
 		...args: any[]
 	) {
 		const url = this.__ocClipperUrl || "";
-		if (isAwemeApiUrl(url)) {
+		if (isCandidateUrl(url)) {
 			this.addEventListener("load", () => {
 				try {
-					absorbText(this.responseText);
+					// responseType 为 json 时 responseText 不可读，直接取
+					// 已解析的 response 对象；text/空时用 responseText 走
+					// 廉价预判，避免无谓 parse
+					if (this.responseType === "json") {
+						absorb(this.response);
+					} else if (!this.responseType || this.responseType === "text") {
+						absorbText(this.responseText);
+					}
 				} catch {
 					// 忽略
 				}

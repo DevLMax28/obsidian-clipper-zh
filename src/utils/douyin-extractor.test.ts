@@ -24,7 +24,7 @@ import {
 	sanitizeDouyinHashtags,
 	selectDouyinCaptionTrack,
 } from "./douyin-extractor";
-import { collectAwemesFromJson } from "./aweme-shapes";
+import { collectAwemesFromJson, mayContainAwemes } from "./aweme-shapes";
 import browser from "./browser-polyfill";
 
 const AWEME = {
@@ -623,25 +623,88 @@ describe("extractDouyinAwemeInfo 音轨选择", () => {
 	});
 });
 
-describe("aweme-shapes 搜索响应吸收", () => {
+describe("aweme-shapes 通用收集（内容特征递归）", () => {
 	test("搜索接口 data[].aweme_info 形状被收集", () => {
 		const json = {
 			data: [
-				{ type: 1, aweme_info: { aweme_id: "111", desc: "A" } },
+				{
+					type: 1,
+					aweme_info: { aweme_id: "7301111111111111111", desc: "A" },
+				},
 				{ type: 2 },
-				{ aweme_info: { aweme_id: "222", desc: "B" } },
+				{
+					aweme_info: { aweme_id: "7302222222222222222", desc: "B" },
+				},
 			],
 		};
 		const ids = collectAwemesFromJson(json).map((a) => a.aweme_id);
-		expect(ids).toEqual(["111", "222"]);
+		expect(ids).toEqual(["7301111111111111111", "7302222222222222222"]);
 	});
 
 	test("详情/列表形状不受影响", () => {
 		expect(
 			collectAwemesFromJson({
-				aweme_detail: { aweme_id: "d1" },
-				data: { aweme_list: [{ aweme_id: "l1" }, { no_id: true }] },
+				aweme_detail: { aweme_id: "7303333333333333333" },
+				data: {
+					aweme_list: [
+						{ aweme_id: "7304444444444444444" },
+						{ no_id: true },
+					],
+				},
 			}).map((a) => a.aweme_id),
-		).toEqual(["d1", "l1"]);
+		).toEqual(["7303333333333333333", "7304444444444444444"]);
+	});
+
+	test("任意深层嵌套（群聊消息形态）也能收集", () => {
+		const json = {
+			data: {
+				message_list: [
+					{
+						content: {
+							payload: JSON.stringify({
+								item_list: [{ aweme_id: "7305555555555555555" }],
+							}),
+						},
+					},
+				],
+			},
+		};
+		// 字符串化的 JSON 不会被递归（桥在 parse 前有预判）；验证纯对象深嵌套
+		const deepObject = {
+			im: {
+				msgs: [
+					{
+						body: {
+							content: {
+								item_list: [
+									{ aweme_id: "7306666666666666666", desc: "群聊视频" },
+								],
+							},
+						},
+					},
+				],
+			},
+		};
+		expect(
+			collectAwemesFromJson(deepObject).map((a) => a.aweme_id),
+		).toEqual(["7306666666666666666"]);
+		expect(collectAwemesFromJson(json)).toEqual([]);
+	});
+
+	test("非法 id 过滤与去重", () => {
+		const json = {
+			list: [
+				{ aweme_id: "123" }, // 太短
+				{ aweme_id: 0 }, // 数字 0
+				{ aweme_id: "7307777777777777777" },
+				{ aweme_id: "7307777777777777777" }, // 重复
+			],
+		};
+		expect(collectAwemesFromJson(json)).toHaveLength(1);
+	});
+
+	test("mayContainAwemes 文本预判", () => {
+		expect(mayContainAwemes('{"data":{"aweme_id":"1"}}')).toBe(true);
+		expect(mayContainAwemes('{"foo":"bar"}')).toBe(false);
 	});
 });
