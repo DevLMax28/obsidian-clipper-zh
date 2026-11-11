@@ -185,10 +185,22 @@ async function renderPanel(): Promise<void> {
 		if (currentState?.status === "done") {
 			box.classList.add("done");
 			const msg = messageSpan();
-			msg.textContent = getMessage("transcribePanelDone");
+			// 轨来源标注（抖音）：旧缓存无标记时按历史策略显示"原声轨"
+			const track =
+				target.platform === "douyin"
+					? currentState.audioSource === "video"
+						? "（视频混合轨）"
+						: "（原声轨）"
+					: "";
+			msg.textContent = getMessage("transcribePanelDone") + track;
 			// 换轨重转：抖音 music 轨转出 BGM 歌词时切视频混合轨再转
 			const redo = document.createElement("button");
-			redo.textContent = getMessage("transcribePanelRedo");
+			redo.textContent =
+				getMessage("transcribePanelRedo") +
+				(target.platform === "douyin" &&
+				currentState.audioSource !== "video"
+					? ""
+					: "");
 			redo.title = getMessage("transcribePanelRedoHint");
 			redo.addEventListener("click", () => {
 				void clearTranscribeCache(target.targetKey).then(() => {

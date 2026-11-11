@@ -108,6 +108,9 @@ export interface TranscribeTaskState {
 	completedSlices: number;
 	promptContext: string;
 	audioUrl: string;
+	/** 抖音：实际使用的音轨（music 原声 / video 混合）——状态查询与完成
+	 * 通知透出，换轨重转是否生效一目了然 */
+	audioSourceUsed?: "music" | "video";
 	/** 解码宿主页（恢复中断任务时重连）。 */
 	tabId?: number;
 	error?: string;
@@ -793,7 +796,7 @@ export async function getTranscribeTaskStatus(
 	const cachePrefix = targetKey.startsWith("dy:")
 		? `dyTranscript:${targetKey.slice(3)}`
 		: `biliTranscript:${targetKey.split(":")[0]}:`;
-	for (const key of Object.keys(local ?? {})) {
+	for (const [key, value] of Object.entries(local ?? {})) {
 		if (key.startsWith(cachePrefix)) {
 			return {
 				platform: targetKey.startsWith("dy:") ? "douyin" : "bilibili",
@@ -803,7 +806,7 @@ export async function getTranscribeTaskStatus(
 				aid: 0,
 				page: 1,
 				durationSec: 0,
-				model: "",
+				model: String((value as any)?.model || ""),
 				status: "done",
 				chunkPlan: [],
 				blockResults: [],
@@ -811,7 +814,10 @@ export async function getTranscribeTaskStatus(
 				completedSlices: 0,
 				promptContext: "",
 				audioUrl: "",
-				createdAt: 0,
+				// 成品缓存里的音轨来源透出（旧缓存无此字段 → undefined，面板
+				// 显示"原声轨"兜底——历史任务全部是 music 优先策略产物）
+				audioSourceUsed: (value as any)?.audioSource,
+				createdAt: Number((value as any)?.createdAt) || 0,
 			};
 		}
 	}
@@ -1396,10 +1402,17 @@ async function runTranscribeEngine(
 					: 0),
 		0,
 	);
+	// 完成通知标注音轨来源（抖音）：换轨重转是否生效在通知里即可确认
+	const trackLabel =
+		state.platform === "douyin"
+			? state.audioSourceUsed === "video"
+				? "（视频混合轨）"
+				: "（原声轨）"
+			: "";
 	deps.notify(
 		failedCount
-			? `AI 转写完成：${failedCount} 段失败，点击转写可补齐`
-			: "AI 转写完成，重新剪藏即可使用",
+			? `AI 转写完成${trackLabel}：${failedCount} 段失败，点击转写可补齐`
+			: `AI 转写完成${trackLabel}，重新剪藏即可使用`,
 	);
 }
 
@@ -1595,6 +1608,7 @@ export async function startTranscribeTask(
 				completedSlices: 0,
 				promptContext: source.promptContext,
 				audioUrl: source.audioUrl,
+				audioSourceUsed: source.audioSourceUsed,
 				tabId: input.tabId,
 				createdAt: Date.now(),
 			};

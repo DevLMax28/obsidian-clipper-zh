@@ -637,7 +637,7 @@ browser.runtime.onMessage.addListener(
 				};
 				getTranscribeTaskStatus(statusRequest.targetKey || "")
 					.then((state) => {
-						sendResponse(
+					sendResponse(
 							state
 								? {
 										success: true,
@@ -646,9 +646,10 @@ browser.runtime.onMessage.addListener(
 										totalChunks: state.totalSlices,
 										// init 期间（chunkPlan 未就绪）浮层显示"启动中"
 										starting: !state.chunkPlan?.length,
+										audioSource: state.audioSourceUsed,
 									}
-									: { success: true, status: null },
-							);
+								: { success: true, status: null },
+						);
 						})
 						.catch((error) => {
 							sendResponse({
