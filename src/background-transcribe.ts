@@ -344,6 +344,8 @@ export interface TranscribeAudioSource {
 	/** 解码失败整块直传时的兜底格式 */
 	fallbackMime: string;
 	fallbackExt: string;
+	/** 抖音：实际使用的音轨（换轨重转透明化，写入成品缓存供剪藏标注） */
+	audioSourceUsed?: "music" | "video";
 	planBlocks(): Promise<TranscribeBlockPlan[]>;
 	downloadBlockAudio(block: TranscribeBlockPlan): Promise<ArrayBuffer>;
 	/** 恢复中断任务时刷新签名 URL（best-effort，失败保持原 URL）。 */
@@ -630,6 +632,15 @@ function createDouyinSource(
 					`视频时长 ${Math.round(aweme.durationSec / 60)} 分钟，超过抖音转写上限（约 20 分钟）`,
 				);
 			}
+			// 换轨重转但数据无真视频流（图集/搜索降级数据 play_addr 塞的是
+			// mp3）：明确告知换轨未生效，仍用原声轨——不再"换汤不换药"地
+			// 静默重跑同一条 BGM
+			if (input.audioSource === "video" && !aweme.videoTrackAvailable) {
+				deps.notify(
+					"该视频无独立视频原声轨（图集或搜索页降级数据），本次仍使用原声轨转写",
+				);
+			}
+			source.audioSourceUsed = aweme.audioSource ?? "music";
 			source.audioUrl = aweme.audioUrl;
 			source.durationSec = aweme.durationSec;
 			source.promptContext = buildPromptContext(aweme.promptParts);
@@ -1370,6 +1381,7 @@ async function runTranscribeEngine(
 		model: state.model,
 		segments: assembleTranscript(state),
 		createdAt: Date.now(),
+		audioSource: source.audioSourceUsed,
 	});
 	await pruneTranscriptCaches();
 	(globalThis as any).chrome?.alarms?.clear("transcribe-heartbeat");

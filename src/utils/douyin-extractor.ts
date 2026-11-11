@@ -233,6 +233,8 @@ export interface DouyinAwemeInfo {
 	audioSizeBytes: number;
 	/** 实际选中的音轨来源，重转时据此切换 */
 	audioSource: "music" | "video";
+	/** play_addr 是否为真视频混合流（false=降级数据塞了 mp3 / 图集无视频轨） */
+	videoTrackAvailable: boolean;
 }
 
 /**
@@ -260,6 +262,15 @@ function firstUrl(urlList: any): string {
  * 字幕轨：video.cla_info.caption_infos（AI 字幕 WebVTT），兼容
  * video.subtitle_infos；音频：music.play_url（原声）优先，回退 play_addr。
  */
+/**
+ * 甄别 URL 是否为音乐轨（而非视频混合流）。实测综合搜索等降级数据把
+ * music 的 mp3 塞进 play_addr.url_list（ies-music 域名 / .mp3 扩展），
+ * 把它当视频轨会"换轨重转换汤不换药"——转出的还是同一条 BGM。
+ */
+export function isMusicUrlLike(url: string): boolean {
+	return /ies-music|\.mp3(\?|$)/i.test(url);
+}
+
 export function extractDouyinAwemeInfo(
 	aweme: any,
 	options?: { audioSource?: DouyinAudioSourcePreference },
@@ -268,13 +279,16 @@ export function extractDouyinAwemeInfo(
 	const video = aweme.video || {};
 	const desc = sanitizeDouyinHashtags(String(aweme.desc || "").trim());
 	const musicUrl = firstUrl(aweme.music?.play_url?.url_list);
-	const playUrl =
+	const rawPlayUrl =
 		firstUrl(video.play_addr?.url_list) ||
 		firstUrl(video.download_addr?.url_list);
-	// auto：原声轨优先（体积小）；video：混合轨优先（music 是纯 BGM 曲目时
-	// 转写会拿到歌词/配乐而非人声，重转换轨）。各自回退到另一方。
-	const preferVideo = options?.audioSource === "video";
-	const useMusic = preferVideo ? !playUrl : Boolean(musicUrl);
+	// 降级数据甄别：play_addr 里塞 mp3 的不算视频流，与 music 轨同源
+	const playUrl = rawPlayUrl && !isMusicUrlLike(rawPlayUrl) ? rawPlayUrl : "";
+	const hasVideoTrack = Boolean(playUrl);
+	// auto：原声轨（music）优先——体积小；video：混合轨优先（music 为纯
+	// BGM 曲目时换轨重转）。无真视频流时两者都落到 music 轨。
+	const useMusic =
+		options?.audioSource === "video" ? !playUrl : Boolean(musicUrl);
 
 	const captions: DouyinCaptionTrack[] = [];
 	const captionInfos = video.cla_info?.caption_infos;
@@ -309,7 +323,13 @@ export function extractDouyinAwemeInfo(
 		durationMs: Number(video.duration) || 0,
 		// 图集只以 images 数组判定：SSR 数据常缺 play_addr（真实地址由水合
 		// XHR 补齐），据 !playUrl 判图集会把普通长视频误判成图集（历史 bug）
-		isImageAlbum: Array.isArray(aweme.images) && aweme.images.length > 0,
+		// 图集判定：images 数组 + duration=0 双条件（实测登录态搜索数据
+		// 图集 duration=0/images≥1，真视频 duration>0/images=0；单看 images
+		// 会把降级数据里偶带的封面图误判成图集）
+		isImageAlbum:
+			Array.isArray(aweme.images) &&
+			aweme.images.length > 0 &&
+			!Number(video.duration),
 		captions,
 		audioUrl: useMusic ? musicUrl : playUrl,
 		audioMime: useMusic ? "audio/mpeg" : "audio/mp4",
@@ -321,6 +341,7 @@ export function extractDouyinAwemeInfo(
 					: video.play_addr?.data_size,
 			) || 0,
 		audioSource: useMusic ? "music" : "video",
+		videoTrackAvailable: hasVideoTrack,
 	};
 }
 
@@ -457,6 +478,8 @@ interface CachedDouyinTranscript {
 	model: string;
 	segments?: Array<{ startSec: number; durationSec: number; text: string }>;
 	createdAt: number;
+	/** 转写音轨来源（换轨重转的透明化标注） */
+	audioSource?: "music" | "video";
 }
 
 async function readCachedDouyinTranscript(
@@ -783,7 +806,9 @@ export async function extractDouyinStructuredContent(
 				cachedHasFailures = cached.segments.some((segment) =>
 					segment.text.includes("转写失败"),
 				);
-				subtitleNotice = `以下内容由 AI 语音转写生成（模型 ${cached.model}），可能存在识别误差`;
+				subtitleNotice = `以下内容由 AI 语音转写生成（模型 ${cached.model}，${
+					cached.audioSource === "video" ? "视频混合轨" : "原声轨"
+				}），可能存在识别误差`;
 			} else if (!track) {
 				subtitleNotice =
 					"未获取到字幕：该视频没有可用字幕轨，可尝试 AI 转写";
@@ -848,6 +873,8 @@ export async function collectDouyinAwemeAudio(
 	durationSec: number;
 	promptParts: string[];
 	audioSource: "music" | "video";
+	/** 无真视频流时换轨重转不可用（图集或搜索降级数据），引擎据此提示 */
+	videoTrackAvailable: boolean;
 } | null> {
 	const aweme = await resolveDouyinAweme(doc, awemeId);
 	const info = aweme
@@ -863,5 +890,6 @@ export async function collectDouyinAwemeAudio(
 		durationSec: info.durationMs / 1000,
 		promptParts: [info.title, info.author, info.description.slice(0, 200)],
 		audioSource: info.audioSource,
+		videoTrackAvailable: info.videoTrackAvailable,
 	};
 }

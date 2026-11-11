@@ -53,3 +53,45 @@ export function collectAwemesFromJson(json: any): any[] {
 export function mayContainAwemes(text: string): boolean {
 	return text.includes('"aweme_id"');
 }
+
+/**
+ * 从流式/分块响应文本中切出所有顶层 JSON 对象（括号平衡扫描）。
+ *
+ * 抖音综合搜索走 SSE 风格自定义分块（十六进制长度行 + 紧凑 JSON 块，
+ * 实测响应 ~680KB / 3 块）：整段 JSON.parse 必然失败。此函数扫描字符，
+ * 遇 `{` 起栈、平衡时切出子串（正确跳过字符串字面量内的括号与转义），
+ * 逐段尝试 parse，收集成功者。长度行不是 `{` 开头自然被跳过。
+ */
+export function extractJsonChunks(text: string): any[] {
+	const chunks: any[] = [];
+	let depth = 0;
+	let start = -1;
+	let inString = false;
+	let escaped = false;
+	for (let i = 0; i < text.length; i += 1) {
+		const ch = text[i];
+		if (depth > 0) {
+			if (inString) {
+				if (escaped) escaped = false;
+				else if (ch === "\\") escaped = true;
+				else if (ch === '"') inString = false;
+			} else if (ch === '"') inString = true;
+			else if (ch === "{") depth += 1;
+			else if (ch === "}") {
+				depth -= 1;
+				if (depth === 0) {
+					try {
+						chunks.push(JSON.parse(text.slice(start, i + 1)));
+					} catch {
+						// 单块损坏不影响其余块
+					}
+					start = -1;
+				}
+			}
+		} else if (ch === "{") {
+			depth = 1;
+			start = i;
+		}
+	}
+	return chunks;
+}

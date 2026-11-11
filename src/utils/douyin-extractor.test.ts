@@ -21,10 +21,15 @@ import {
 	parseDouyinUrl,
 	parseWebVttCues,
 	resolveDouyinViewingContext,
+	isMusicUrlLike,
 	sanitizeDouyinHashtags,
 	selectDouyinCaptionTrack,
 } from "./douyin-extractor";
-import { collectAwemesFromJson, mayContainAwemes } from "./aweme-shapes";
+import {
+	collectAwemesFromJson,
+	extractJsonChunks,
+	mayContainAwemes,
+} from "./aweme-shapes";
 import browser from "./browser-polyfill";
 
 const AWEME = {
@@ -135,6 +140,8 @@ describe("extractDouyinAwemeInfo", () => {
 	test("detects image albums", () => {
 		const aweme = JSON.parse(JSON.stringify(AWEME));
 		aweme.images = [{}, {}];
+		// 真实图集数据 duration=0（无视频轨），双条件判定
+		aweme.video.duration = 0;
 		expect(extractDouyinAwemeInfo(aweme)!.isImageAlbum).toBe(true);
 	});
 
@@ -706,5 +713,78 @@ describe("aweme-shapes 通用收集（内容特征递归）", () => {
 	test("mayContainAwemes 文本预判", () => {
 		expect(mayContainAwemes('{"data":{"aweme_id":"1"}}')).toBe(true);
 		expect(mayContainAwemes('{"foo":"bar"}')).toBe(false);
+	});
+});
+
+describe("流式/降级数据修复", () => {
+	test("extractJsonChunks 解析 SSE 分块响应（十六进制长度行 + JSON 块）", async () => {
+		const chunk1 = JSON.stringify({
+			status_code: 0,
+			data: [{ aweme_info: { aweme_id: "7301111111111111111" } }],
+		});
+		const chunk2 = JSON.stringify({ data: [] });
+		const text = `${chunk1.length.toString(16)}\n${chunk1}${chunk2.length.toString(16)}\n${chunk2}`;
+		const parsed = extractJsonChunks(text);
+		expect(parsed).toHaveLength(2);
+		expect(parsed[0]?.data?.[0]?.aweme_info?.aweme_id).toBe(
+			"7301111111111111111",
+		);
+		// 标准单 JSON 响应同样只切出 1 块
+		expect(extractJsonChunks(chunk1)).toHaveLength(1);
+		// 字符串内的花括号不破坏平衡
+		expect(
+			extractJsonChunks('{"s":"a{b}c","n":1}'),
+		).toEqual([{ s: "a{b}c", n: 1 }]);
+	});
+
+	test("isMusicUrlLike 甄别降级数据 play_addr 里的 mp3", () => {
+		expect(
+			isMusicUrlLike(
+				"https://sf11-cdn-tos.douyinstatic.com/obj/ies-music/7680473341995535142.mp3",
+			),
+		).toBe(true);
+		expect(
+			isMusicUrlLike("https://v.douyin.com/abc/def/video.m4a"),
+		).toBe(false);
+	});
+
+	test("play_addr 塞 mp3 的降级数据：换轨请求仍落 music 轨且 videoTrackAvailable=false", () => {
+		const degraded = {
+			...AWEME,
+			video: {
+				...AWEME.video,
+				duration: 0,
+				play_addr: {
+					url_list: [
+						"https://sf11-cdn-tos.douyinstatic.com/obj/ies-music/7680473341995535142.mp3",
+					],
+				},
+			},
+		};
+		const info = extractDouyinAwemeInfo(degraded, {
+			audioSource: "video",
+		});
+		expect(info?.videoTrackAvailable).toBe(false);
+		expect(info?.audioSource).toBe("music");
+		expect(info?.audioUrl).toBe(AWEME.music.play_url.url_list[0]);
+	});
+
+	test("真视频流数据：换轨请求取 play_addr 且 available=true", () => {
+		const full = {
+			...AWEME,
+			video: {
+				...AWEME.video,
+				duration: 531344,
+				images: undefined,
+				play_addr: {
+					url_list: ["https://v.douyin.com/obj/video.m4a"],
+					data_size: 8000,
+				},
+			},
+		};
+		const info = extractDouyinAwemeInfo(full, { audioSource: "video" });
+		expect(info?.videoTrackAvailable).toBe(true);
+		expect(info?.audioSource).toBe("video");
+		expect(info?.isImageAlbum).toBe(false);
 	});
 });

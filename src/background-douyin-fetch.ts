@@ -180,6 +180,8 @@ export interface DouyinAwemeAudio {
 	promptParts: string[];
 	/** 实际选中的音轨来源（music 原声 / video 混合轨），重转时据此切换 */
 	audioSource?: "music" | "video";
+	/** 无真视频流时换轨重转不可用（图集或搜索降级数据） */
+	videoTrackAvailable?: boolean;
 }
 
 /**

@@ -13,7 +13,11 @@
  * 可能携带视频数据），命中才 JSON.parse + 递归收集（utils/aweme-shapes）。
  * 覆盖任何已知/未知入口（搜索列表模态、群聊分享、未来新端点）。
  */
-import { collectAwemesFromJson, mayContainAwemes } from "./utils/aweme-shapes";
+import {
+	collectAwemesFromJson,
+	extractJsonChunks,
+	mayContainAwemes,
+} from "./utils/aweme-shapes";
 
 (function () {
 	const win = window as any;
@@ -59,9 +63,17 @@ import { collectAwemesFromJson, mayContainAwemes } from "./utils/aweme-shapes";
 	const absorbText = (text: string): void => {
 		try {
 			if (!mayContainAwemes(text)) return;
-			absorb(JSON.parse(text));
+			try {
+				absorb(JSON.parse(text));
+			} catch {
+				// 整体 parse 失败 = 流式/分块响应（综合搜索 SSE：十六进制
+				// 长度行 + JSON 块）——括号平衡扫描逐块解析吸收
+				for (const chunk of extractJsonChunks(text)) {
+					absorb(chunk);
+				}
+			}
 		} catch {
-			// 非 JSON（流式分片等）忽略
+			// 页面数据格式异常时静默跳过
 		}
 	};
 
