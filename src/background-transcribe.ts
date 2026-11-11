@@ -810,21 +810,35 @@ export async function getTranscribeTaskStatus(
 /** 转写成品缓存的保留上限（LRU：超过按 createdAt 淘汰最旧，防止
  * chrome.storage.local 无限膨胀——转写文本本身很小，上限只作护栏）。 */
 const TRANSCRIPT_CACHE_KEEP = 100;
+/** 转写成品缓存 TTL：剪藏注入后内容已落入 vault，缓存只为重复剪藏/免重跑
+ * 服务，超期即回收（剪藏后的库内副本才是长期存储）。 */
+const TRANSCRIPT_CACHE_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 const TRANSCRIPT_CACHE_PREFIXES = ["dyTranscript:", "biliTranscript:"];
 
-/** 纯函数：从 (key, createdAt) 全量记录中选出应淘汰的键（按时间新→旧保留）。 */
+/**
+ * 纯函数：从 (key, createdAt) 全量记录中选出应淘汰的键——超 TTL 的直接
+ * 淘汰；未超期的按 LRU 保留最新 keep 条。now 注入便于测试。
+ */
 export function pickStaleTranscriptCacheKeys(
 	entries: Array<{ key: string; createdAt: number }>,
 	keep = TRANSCRIPT_CACHE_KEEP,
+	now = Date.now(),
 ): string[] {
 	const transcriptEntries = entries.filter(({ key }) =>
 		TRANSCRIPT_CACHE_PREFIXES.some((prefix) => key.startsWith(prefix)),
 	);
-	if (transcriptEntries.length <= keep) return [];
-	return transcriptEntries
-		.sort((left, right) => right.createdAt - left.createdAt)
-		.slice(keep)
-		.map(({ key }) => key);
+	const expired = transcriptEntries.filter(
+		({ createdAt }) => now - createdAt > TRANSCRIPT_CACHE_TTL_MS,
+	);
+	const live = transcriptEntries.filter(
+		({ createdAt }) => now - createdAt <= TRANSCRIPT_CACHE_TTL_MS,
+	);
+	const overflow = live.length > keep
+		? live
+				.sort((left, right) => right.createdAt - left.createdAt)
+				.slice(keep)
+		: [];
+	return [...expired, ...overflow].map(({ key }) => key);
 }
 
 /**
@@ -1461,8 +1475,12 @@ export async function startTranscribeTask(
 	async function runLockedTargetTask(): Promise<void> {
 	const cached = await deps.storageGet(source.cacheKey);
 	// 仅完整成品才短路：带失败占位符的缓存允许重新转写补齐（历史 bug：
-	// 半成品缓存把后续重试全部挡在"已有转写"之外，失败片段永远无法补全）
-	if (cachedResultIsClean(cached)) {
+	// 半成品缓存把后续重试全部挡在"已有转写"之外，失败片段永远无法补全）。
+	// 显式换轨重转（audioSource=video）不短路——即使成品完好也要重跑：
+	// 旧成品可能转的是 BGM 而非人声，用户换轨就是为了废弃它。
+	const requestedAudioSource =
+		input.platform === "douyin" ? (input.audioSource ?? "auto") : "auto";
+	if (cachedResultIsClean(cached) && requestedAudioSource !== "video") {
 		deps.notify("该视频已有 AI 转写字幕，重新剪藏即可使用");
 		return;
 	}

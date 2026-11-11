@@ -9,7 +9,7 @@ import {
 import {
 	DOUYIN_TRANSCRIBE_NEED_PREFIX,
 	isDouyinSiteUrl,
-	resolveDouyinViewingContext,
+	resolveDouyinViewingContextDeep,
 } from "./utils/douyin-extractor";
 import { createLogger } from "./utils/logger";
 
@@ -62,7 +62,7 @@ function isPanelSupportedUrl(url: string): boolean {
 	return isBilibiliVideoUrl(url) || isDouyinSiteUrl(url);
 }
 
-function resolvePanelTarget(): PanelTarget | null {
+async function resolvePanelTarget(): Promise<PanelTarget | null> {
 	if (isBilibiliVideoUrl(location.href)) {
 		const parsed = parseBilibiliUrl(location.href);
 		if (!parsed.bvid) return null;
@@ -75,9 +75,9 @@ function resolvePanelTarget(): PanelTarget | null {
 		};
 	}
 	if (isDouyinSiteUrl(location.href)) {
-		// 通用"正在观看单个视频"判定：URL 路径/参数（modal_id 等）→ 大 video
-		// 视口启发式。搜索页、主页模态、分享落地与 feed/详情页同构处理。
-		const context = resolveDouyinViewingContext(document);
+		// 通用"正在观看单个视频"判定（含群聊/消息等无链接入口的桥兜底）：
+		// URL 路径/参数（modal_id 等）→ 大 video 视口启发式 → 桥最近条目。
+		const context = await resolveDouyinViewingContextDeep(document);
 		if (!context) return null;
 		return {
 			platform: "douyin",
@@ -131,7 +131,7 @@ async function clearTranscribeCache(targetKey: string): Promise<void> {
 
 async function renderPanel(): Promise<void> {
 	document.getElementById(PANEL_ID)?.remove();
-	const target = resolvePanelTarget();
+	const target = await resolvePanelTarget();
 	if (!target) return;
 
 	// 有运行中任务或已完成的转写 → 显示（进度/完成态）

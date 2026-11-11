@@ -127,6 +127,32 @@ export function resolveDouyinViewingContext(doc: Document): {
 }
 
 /**
+ * resolveDouyinViewingContext 的异步加深版（第 4 级兜底）：单视频播放态
+ * 但页面没有 /video/{id} 锚链接时（群聊/消息列表里点开的视频预览、聊天
+ * 卡片不走标准链接），取桥里**最近被页面自身请求**的 aweme——打开预览
+ * 时页面会请求该视频的详情接口，桥按时间序可锁定。仅在非 feed 页且大
+ * video 确在播放时启用（feed 页链接启发式足够且桥批量吸收无法分辨单个）。
+ */
+export async function resolveDouyinViewingContextDeep(
+	doc: Document,
+): Promise<{ awemeId: string } | null> {
+	const syncContext = resolveDouyinViewingContext(doc);
+	if (syncContext) return syncContext;
+	if (isDouyinFeedUrl(doc.URL) || !hasPlayingDouyinVideo(doc)) return null;
+	try {
+		const resp = await sendBackgroundMessage({
+			action: "fetchDouyinBridgeData",
+		});
+		const aweme = resp?.aweme;
+		const awemeId = aweme ? String(aweme.aweme_id || "") : "";
+		return /^\d+$/.test(awemeId) ? { awemeId } : null;
+	} catch {
+		// 桥不可达（页面无桥或扩展通道异常）：维持 null，不劣化
+		return null;
+	}
+}
+
+/**
  * 在 SSR 数据（__UNIVERSAL_DATA_FOR_REHYDRATION__）中探测 aweme 详情。
  * 抖音历史版本路径有变体，按「能找到带 aweme_id 的对象」逐个探测。
  */
@@ -679,7 +705,7 @@ export async function extractDouyinStructuredContent(
 		return null;
 	}
 
-	const context = resolveDouyinViewingContext(doc);
+	const context = await resolveDouyinViewingContextDeep(doc);
 	if (!context) {
 		return buildDouyinFallbackContent(
 			doc,

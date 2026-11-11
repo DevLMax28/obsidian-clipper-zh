@@ -25,7 +25,7 @@ import {
 	collectDouyinAwemeAudio,
 	extractDouyinStructuredContent,
 	isDouyinSiteUrl,
-	resolveDouyinViewingContext,
+	resolveDouyinViewingContextDeep,
 } from "./utils/douyin-extractor";
 import {
 	extractFeishuStructuredContent,
@@ -1032,25 +1032,29 @@ function scheduleTranscribeAutoProbe(): void {
 	let timer: number | null = null;
 	const probe = () => {
 		timer = null;
-		try {
-			if (isBilibiliVideoUrl(location.href)) {
-				const { bvid } = parseBilibiliUrl(location.href);
-				if (!bvid || probed.has(bvid)) return;
-				probed.add(bvid);
-				void extractBilibiliStructuredContent(document).catch(() => {
-					// 探测失败静默：剪藏时还会再走完整链路
-				});
-			} else if (isDouyinSiteUrl(location.href)) {
-				const context = resolveDouyinViewingContext(document);
-				if (!context || probed.has(context.awemeId)) return;
-				probed.add(context.awemeId);
-				void extractDouyinStructuredContent(document).catch(() => {
-					// 同上
-				});
+		void (async () => {
+			try {
+				if (isBilibiliVideoUrl(location.href)) {
+					const { bvid } = parseBilibiliUrl(location.href);
+					if (!bvid || probed.has(bvid)) return;
+					probed.add(bvid);
+					void extractBilibiliStructuredContent(document).catch(() => {
+						// 探测失败静默：剪藏时还会再走完整链路
+					});
+				} else if (isDouyinSiteUrl(location.href)) {
+					const context = await resolveDouyinViewingContextDeep(
+						document,
+					);
+					if (!context || probed.has(context.awemeId)) return;
+					probed.add(context.awemeId);
+					void extractDouyinStructuredContent(document).catch(() => {
+						// 同上
+					});
+				}
+			} catch {
+				// 探测异常不影响页面
 			}
-		} catch {
-			// 探测异常不影响页面
-		}
+		})();
 	};
 	const schedule = () => {
 		if (timer !== null) clearTimeout(timer);

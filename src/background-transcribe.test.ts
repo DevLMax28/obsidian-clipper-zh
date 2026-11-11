@@ -846,15 +846,16 @@ describe("startTranscribeTask (douyin)", () => {
 
 describe("pickStaleTranscriptCacheKeys", () => {
 	test("只处理转写缓存键，保留最新 N 条淘汰更旧者", () => {
+		const now = Date.now();
 		const entries = [
-			{ key: "dyTranscript:1", createdAt: 100 },
-			{ key: "biliTranscript:B1:1", createdAt: 300 },
-			{ key: "other:noise", createdAt: 999 },
-			{ key: "dyTranscript:2", createdAt: 200 },
-			{ key: "biliTranscript:B2:1", createdAt: 50 },
+			{ key: "dyTranscript:1", createdAt: now - 300 },
+			{ key: "biliTranscript:B1:1", createdAt: now - 100 },
+			{ key: "other:noise", createdAt: now },
+			{ key: "dyTranscript:2", createdAt: now - 200 },
+			{ key: "biliTranscript:B2:1", createdAt: now - 350 },
 		];
-		// 保留 2 条最新（300/200），淘汰 100/50；noise 键不参与
-		expect(pickStaleTranscriptCacheKeys(entries, 2).sort()).toEqual([
+		// 保留 2 条最新（now-100/now-200），淘汰更旧两条；noise 键不参与
+		expect(pickStaleTranscriptCacheKeys(entries, 2, now).sort()).toEqual([
 			"biliTranscript:B2:1",
 			"dyTranscript:1",
 		]);
@@ -863,9 +864,24 @@ describe("pickStaleTranscriptCacheKeys", () => {
 	test("未超上限返回空", () => {
 		expect(
 			pickStaleTranscriptCacheKeys(
-				[{ key: "dyTranscript:1", createdAt: 1 }],
+				[{ key: "dyTranscript:1", createdAt: Date.now() - 1000 }],
 				100,
+				Date.now(),
 			),
 		).toEqual([]);
+	});
+
+	test("超过 90 天 TTL 的缓存直接淘汰（即使未超条数上限）", () => {
+		const now = Date.now();
+		expect(
+			pickStaleTranscriptCacheKeys(
+				[
+					{ key: "dyTranscript:old", createdAt: now - 91 * 24 * 3600 * 1000 },
+					{ key: "dyTranscript:fresh", createdAt: now - 1000 },
+				],
+				100,
+				now,
+			),
+		).toEqual(["dyTranscript:old"]);
 	});
 });

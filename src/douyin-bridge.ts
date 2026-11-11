@@ -7,6 +7,8 @@
  * window.__ocClipperDyBridge，扩展经 chrome.scripting.executeScript(world:MAIN)
  * 读取。不发请求、不改请求，签名完全由页面完成。
  */
+import { collectAwemesFromJson } from "./utils/aweme-shapes";
+
 (function () {
 	const win = window as any;
 	if (win.__ocClipperDyBridgeInstalled) return;
@@ -16,9 +18,10 @@
 	const store = win.__ocClipperDyBridge ?? { byId: {} };
 	win.__ocClipperDyBridge = store;
 
-	// 按 URL 前缀粗筛 + 按响应形状吸收（absorb 只认 aweme_detail/aweme_list）。
-	// 实测 PC 端：详情走 /aweme/v1/web/aweme/detail/，推荐流走
-	// /aweme/v2/web/module/feed/（v2！），用户作品走 /aweme/v1/web/aweme/post/。
+	// 按 URL 前缀粗筛 + 按响应形状吸收（形状枚举见 utils/aweme-shapes：
+	// 详情/列表/搜索 data[].aweme_info 等）。实测 PC 端：详情走
+	// /aweme/v1/web/aweme/detail/，推荐流走 /aweme/v2/web/module/feed/（v2！），
+	// 用户作品走 /aweme/v1/web/aweme/post/，搜索走 /aweme/v1/web/search/item/。
 	// 前缀放宽到 v1/v2 全量，避免抖音端点迁移再次漏捕。
 	const isAwemeApiUrl = (url: unknown): boolean =>
 		typeof url === "string" &&
@@ -26,21 +29,14 @@
 
 	const absorb = (json: any): void => {
 		try {
-			const items: any[] = [];
-			if (json?.aweme_detail) items.push(json.aweme_detail);
-			if (json?.data?.aweme_detail) items.push(json.data.aweme_detail);
-			if (Array.isArray(json?.aweme_list)) items.push(...json.aweme_list);
-			if (Array.isArray(json?.data?.aweme_list))
-				items.push(...json.data.aweme_list);
+			const items = collectAwemesFromJson(json);
 			let added = false;
 			for (const aweme of items) {
-				if (aweme?.aweme_id) {
-					store.byId[String(aweme.aweme_id)] = {
-						aweme,
-						ts: Date.now(),
-					};
-					added = true;
-				}
+				store.byId[String(aweme.aweme_id)] = {
+					aweme,
+					ts: Date.now(),
+				};
+				added = true;
 			}
 			if (added) {
 				const ids = Object.keys(store.byId);

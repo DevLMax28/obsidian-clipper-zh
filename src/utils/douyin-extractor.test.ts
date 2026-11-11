@@ -24,6 +24,7 @@ import {
 	sanitizeDouyinHashtags,
 	selectDouyinCaptionTrack,
 } from "./douyin-extractor";
+import { collectAwemesFromJson } from "./aweme-shapes";
 import browser from "./browser-polyfill";
 
 const AWEME = {
@@ -619,5 +620,28 @@ describe("extractDouyinAwemeInfo 音轨选择", () => {
 		});
 		expect(info?.description).toBe("＃标签A 标题内容 ＃标签B");
 		expect(info?.title).toBe("＃标签A 标题内容 ＃标签B");
+	});
+});
+
+describe("aweme-shapes 搜索响应吸收", () => {
+	test("搜索接口 data[].aweme_info 形状被收集", () => {
+		const json = {
+			data: [
+				{ type: 1, aweme_info: { aweme_id: "111", desc: "A" } },
+				{ type: 2 },
+				{ aweme_info: { aweme_id: "222", desc: "B" } },
+			],
+		};
+		const ids = collectAwemesFromJson(json).map((a) => a.aweme_id);
+		expect(ids).toEqual(["111", "222"]);
+	});
+
+	test("详情/列表形状不受影响", () => {
+		expect(
+			collectAwemesFromJson({
+				aweme_detail: { aweme_id: "d1" },
+				data: { aweme_list: [{ aweme_id: "l1" }, { no_id: true }] },
+			}).map((a) => a.aweme_id),
+		).toEqual(["d1", "l1"]);
 	});
 });
