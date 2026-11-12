@@ -271,6 +271,35 @@ export function isMusicUrlLike(url: string): boolean {
 	return /ies-music|\.mp3(\?|$)/i.test(url);
 }
 
+/**
+ * 从 performance 资源表抓播放器实际在用的 DASH 音频流 URL（终极兜底）。
+ *
+ * 抖音 PC 播放器走 MSE：video 元素是 blob:，但背后的分段请求（douyinvod
+ * CDN，DASH 音频分段带 mime_type=audio_mp4 参数）在资源表可见。这条 URL
+ * 是"页面真实播放中的音轨"（人声+BGM 混合，从视频流分离的 AAC）——
+ * **能播就能抓**，不依赖任何接口数据形状，对群聊/搜索/精选/feed 全入口
+ * 通用（接口数据是降级版 play_addr=mp3 时依然可用）。
+ * URL 由播放器刚请求过（签名有效），直接 GET 返回完整 fMP4 音频。
+ */
+export function collectDouyinActiveAudioUrl(doc: Document): string | null {
+	const perf = (doc.defaultView as Window | null)?.performance;
+	const entries = perf?.getEntriesByType?.("resource") as
+		| Array<{ name: string; startTime: number }>
+		| undefined;
+	if (!entries?.length) return null;
+	let best: { url: string; startTime: number } | null = null;
+	for (const entry of entries) {
+		const url = entry.name || "";
+		// douyinvod CDN + DASH 音频分段参数（区分视频分段的 video_mp4）
+		if (!/douyinvod\.com/.test(url)) continue;
+		if (!/[?&]mime_type=audio_mp4([&#]|$)/i.test(url)) continue;
+		if (!best || entry.startTime > best.startTime) {
+			best = { url, startTime: entry.startTime };
+		}
+	}
+	return best?.url ?? null;
+}
+
 export function extractDouyinAwemeInfo(
 	aweme: any,
 	options?: { audioSource?: DouyinAudioSourcePreference },
@@ -881,6 +910,33 @@ export async function collectDouyinAwemeAudio(
 		? extractDouyinAwemeInfo(aweme, { audioSource: options?.audioSource })
 		: null;
 	if (!info) return null;
+	// 换轨兜底：接口数据无真视频流（群聊/搜索/精选降级数据 play_addr 是
+	// mp3）时，从 performance 抓播放器实际在用的 DASH 音频分段——视频正在
+	// 播放就必然可用，含人声+BGM 混合的真实音轨（fMP4/AAC）
+	if (
+		options?.audioSource === "video" &&
+		!info.videoTrackAvailable &&
+		!info.isImageAlbum
+	) {
+		const activeUrl = collectDouyinActiveAudioUrl(doc);
+		if (activeUrl) {
+			return {
+				awemeId: info.awemeId,
+				audioUrl: activeUrl,
+				audioMime: "audio/mp4",
+				audioExt: "m4a",
+				sizeBytes: 0,
+				durationSec: info.durationMs / 1000,
+				promptParts: [
+					info.title,
+					info.author,
+					info.description.slice(0, 200),
+				],
+				audioSource: "video",
+				videoTrackAvailable: true,
+			};
+		}
+	}
 	return {
 		awemeId: info.awemeId,
 		audioUrl: info.audioUrl,

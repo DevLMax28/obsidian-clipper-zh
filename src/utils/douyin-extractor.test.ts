@@ -10,6 +10,7 @@ vi.mock("./browser-polyfill", () => ({
 }));
 
 import {
+	collectDouyinActiveAudioUrl,
 	collectDouyinAwemeAudio,
 	extractDouyinAwemeInfo,
 	extractDouyinStructuredContent,
@@ -786,5 +787,31 @@ describe("流式/降级数据修复", () => {
 		expect(info?.videoTrackAvailable).toBe(true);
 		expect(info?.audioSource).toBe("video");
 		expect(info?.isImageAlbum).toBe(false);
+	});
+});
+
+describe("collectDouyinActiveAudioUrl 播放器活跃音轨兜底", () => {
+	test("从 performance 抓 douyinvod 音频分段（取最新，区分视频分段）", () => {
+		const { document: doc } = parseHTML("<html><body></body></html>");
+		const view = doc.defaultView as any;
+		view.performance = {
+			getEntriesByType: () => [
+				{ name: "https://v26-web.douyinvod.com/a/video/tos/?mime_type=video_mp4&f=1", startTime: 100 },
+				{ name: "https://v26-web.douyinvod.com/a/video/tos/?mime_type=audio_mp4&f=1", startTime: 200 },
+				{ name: "https://v3-web.douyinvod.com/b/audio/?mime_type=audio_mp4&f=2", startTime: 300 },
+				{ name: "https://sf11-cdn-tos.douyinstatic.com/obj/ies-music/x.mp3", startTime: 400 },
+			],
+		};
+		expect(collectDouyinActiveAudioUrl(doc as unknown as Document)).toBe(
+			"https://v3-web.douyinvod.com/b/audio/?mime_type=audio_mp4&f=2",
+		);
+	});
+
+	test("无音频分段返回 null", () => {
+		const { document: doc } = parseHTML("<html><body></body></html>");
+		(doc.defaultView as any).performance = {
+			getEntriesByType: () => [],
+		};
+		expect(collectDouyinActiveAudioUrl(doc as unknown as Document)).toBeNull();
 	});
 });
