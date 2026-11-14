@@ -26,6 +26,10 @@ import {
 	fetchDouyinCaptionDirect,
 	fetchDouyinFeedApiDirect,
 } from "./background-douyin-fetch";
+import {
+	initMediaAudioWatch,
+	getActiveAudioTrackUrl,
+} from "./background-media-watch";
 
 const bgLogger = createLogger("Background");
 
@@ -424,6 +428,9 @@ async function initialize() {
 		// Set up tab listeners
 		await setupTabListeners();
 
+		// 网络层活跃音轨观察器（换轨重转兜底数据源）
+		initMediaAudioWatch();
+
 		browser.tabs.onRemoved.addListener((tabId) => {
 			delete highlighterModeState[tabId];
 			delete readerModeState[tabId];
@@ -726,6 +733,30 @@ browser.runtime.onMessage.addListener(
 				fetchDouyinFeedApiDirect(feedRequest.awemeId)
 					.then((data) => {
 						sendResponse({ success: true, data });
+					})
+					.catch((error) => {
+						sendResponse({
+							success: false,
+							error:
+								error instanceof Error
+									? error.message
+									: String(error),
+						});
+					});
+				return true;
+			}
+
+			if (typedRequest.action === "getActiveMediaAudioTrack") {
+				// 换轨重转兜底：返回本 tab 最近捕获的 douyinvod 音频轨 URL
+				// （webRequest 网络层记录，不受页面 performance buffer 溢出影响）
+				const tabId = sender.tab?.id;
+				if (tabId == null) {
+					sendResponse({ success: false, error: "No tab ID" });
+					return true;
+				}
+				getActiveAudioTrackUrl(tabId)
+					.then((url) => {
+						sendResponse({ success: true, url });
 					})
 					.catch((error) => {
 						sendResponse({

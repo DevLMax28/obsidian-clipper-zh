@@ -635,14 +635,6 @@ function createDouyinSource(
 					`视频时长 ${Math.round(aweme.durationSec / 60)} 分钟，超过抖音转写上限（约 20 分钟）`,
 				);
 			}
-			// 换轨重转但数据无真视频流（图集/搜索降级数据 play_addr 塞的是
-			// mp3）：明确告知换轨未生效 + 可操作的补救路径（详情页的 detail
-			// 接口才提供完整 play_addr——实测 douyinvod 真视频流含人声）
-			if (input.audioSource === "video" && !aweme.videoTrackAvailable) {
-				deps.notify(
-					"当前页面数据无视频原声轨（仅 BGM），换轨未生效。请点击视频标题进入详情页后重试「换轨重转」",
-				);
-			}
 			source.audioSourceUsed = aweme.audioSource ?? "music";
 			source.audioUrl = aweme.audioUrl;
 			source.durationSec = aweme.durationSec;

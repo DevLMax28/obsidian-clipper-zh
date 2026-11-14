@@ -272,14 +272,19 @@ export function isMusicUrlLike(url: string): boolean {
 }
 
 /**
- * 从 performance 资源表抓播放器实际在用的 DASH 音频流 URL（终极兜底）。
+ * 从 performance 资源表抓播放器实际在用的 DASH 音频流 URL（兜底之一）。
  *
- * 抖音 PC 播放器走 MSE：video 元素是 blob:，但背后的分段请求（douyinvod
- * CDN，DASH 音频分段带 mime_type=audio_mp4 参数）在资源表可见。这条 URL
- * 是"页面真实播放中的音轨"（人声+BGM 混合，从视频流分离的 AAC）——
- * **能播就能抓**，不依赖任何接口数据形状，对群聊/搜索/精选/feed 全入口
- * 通用（接口数据是降级版 play_addr=mp3 时依然可用）。
- * URL 由播放器刚请求过（签名有效），直接 GET 返回完整 fMP4 音频。
+ * 抖音 PC 播放器走 MSE：video 元素是 blob:，背后的真实流请求（douyinvod
+ * CDN）在资源表可见。音频轨的实测形态：路径含 media-audio-（如
+ * media-audio-und-mp4a），mime_type 参数为 video_mp4 而非 audio_mp4——
+ * 详情页播放器另有 mime_type=audio_mp4 参数形态，两种都匹配。这条 URL
+ * 是"页面真实播放中的音轨"（人声+BGM 混合，从视频流分离的 AAC），GET
+ * 返回完整 fMP4 音轨。
+ *
+ * 注意 resource timing buffer 默认仅 250 条：页面开得久会被静态资源挤爆
+ * （实测群聊弹窗场景 perfCount 恰为 250 且无任何 douyinvod 条目），所以
+ * 本函数只是兜底链的一环——抓不到时再走 background 的 webRequest 网络
+ * 层记录（collectDouyinAwemeAudio 内衔接）。
  */
 export function collectDouyinActiveAudioUrl(doc: Document): string | null {
 	const perf = (doc.defaultView as Window | null)?.performance;
@@ -290,14 +295,33 @@ export function collectDouyinActiveAudioUrl(doc: Document): string | null {
 	let best: { url: string; startTime: number } | null = null;
 	for (const entry of entries) {
 		const url = entry.name || "";
-		// douyinvod CDN + DASH 音频分段参数（区分视频分段的 video_mp4）
+		// douyinvod CDN + 音频轨特征：路径 media-audio-*（弹窗/feed 播放器）
+		// 或 mime_type=audio_mp4 参数（详情页播放器）；视频轨是 media-video-*
 		if (!/douyinvod\.com/.test(url)) continue;
-		if (!/[?&]mime_type=audio_mp4([&#]|$)/i.test(url)) continue;
+		const isAudioTrack =
+			/\/media-audio-/.test(url) ||
+			/[?&]mime_type=audio_mp4([&#]|$)/i.test(url);
+		if (!isAudioTrack) continue;
 		if (!best || entry.startTime > best.startTime) {
 			best = { url, startTime: entry.startTime };
 		}
 	}
 	return best?.url ?? null;
+}
+
+/**
+ * 向 background 查询本 tab 网络层最近捕获的音频轨 URL（webRequest 观察，
+ * 不受页面 performance buffer 溢出影响）。content script 专用。
+ */
+async function fetchActiveAudioTrackFromBackground(): Promise<string | null> {
+	try {
+		const resp = (await browser.runtime.sendMessage({
+			action: "getActiveMediaAudioTrack",
+		})) as { success?: boolean; url?: string | null } | undefined;
+		return resp?.success ? resp.url ?? null : null;
+	} catch {
+		return null;
+	}
 }
 
 export function extractDouyinAwemeInfo(
@@ -911,14 +935,20 @@ export async function collectDouyinAwemeAudio(
 		: null;
 	if (!info) return null;
 	// 换轨兜底：接口数据无真视频流（群聊/搜索/精选降级数据 play_addr 是
-	// mp3）时，从 performance 抓播放器实际在用的 DASH 音频分段——视频正在
-	// 播放就必然可用，含人声+BGM 混合的真实音轨（fMP4/AAC）
+	// mp3）时，抓播放器实际在用的 DASH 音频轨——含人声+BGM 混合的真实
+	// 音轨（fMP4/AAC）。两级来源：performance 资源表（快，但 buffer 250
+	// 条会被挤爆）→ background webRequest 网络层记录（播放过就一定有）。
+	// 全部失手时返回 null 让上层明确报错，而非静默回落 BGM 轨——那会让
+	// 用户误以为换轨成功但内容依旧错误。
 	if (
 		options?.audioSource === "video" &&
 		!info.videoTrackAvailable &&
 		!info.isImageAlbum
 	) {
-		const activeUrl = collectDouyinActiveAudioUrl(doc);
+		let activeUrl = collectDouyinActiveAudioUrl(doc);
+		if (!activeUrl) {
+			activeUrl = await fetchActiveAudioTrackFromBackground();
+		}
 		if (activeUrl) {
 			return {
 				awemeId: info.awemeId,
@@ -936,6 +966,9 @@ export async function collectDouyinAwemeAudio(
 				videoTrackAvailable: true,
 			};
 		}
+		// 视频非图集但两级兜底都未抓到音轨（页面从未播放过该视频）：
+		// 明确失败，调用方据此提示"播放视频后重试"
+		return null;
 	}
 	return {
 		awemeId: info.awemeId,

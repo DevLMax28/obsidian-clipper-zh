@@ -16,6 +16,7 @@
 		"storage",
 		"scripting",
 		"declarativeNetRequest",
+		"webRequest",
 		"cookies"
 	],
 	"host_permissions": [

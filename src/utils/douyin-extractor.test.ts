@@ -814,4 +814,38 @@ describe("collectDouyinActiveAudioUrl 播放器活跃音轨兜底", () => {
 		};
 		expect(collectDouyinActiveAudioUrl(doc as unknown as Document)).toBeNull();
 	});
+
+	test("弹窗/feed 播放器形态：路径 media-audio-*（mime_type 参数为 video_mp4）", () => {
+		const { document: doc } = parseHTML("<html><body></body></html>");
+		// 2026-11 群聊弹窗实测：音频轨路径含 media-audio-und-mp4a，
+		// 参数 mime_type=video_mp4（与视频轨同值），仅路径可区分
+		(doc.defaultView as any).performance = {
+			getEntriesByType: () => [
+				{
+					name: "https://v26-web.douyinvod.com/x/video/tos/cn/oYMWiA/media-video-hvc1/?a=6383&mime_type=video_mp4&br=359",
+					startTime: 100,
+				},
+				{
+					name: "https://v26-web.douyinvod.com/y/video/tos/cn/o8aBsg/media-audio-und-mp4a/?a=6383&mime_type=video_mp4&br=49",
+					startTime: 200,
+				},
+			],
+		};
+		expect(collectDouyinActiveAudioUrl(doc as unknown as Document)).toBe(
+			"https://v26-web.douyinvod.com/y/video/tos/cn/o8aBsg/media-audio-und-mp4a/?a=6383&mime_type=video_mp4&br=49",
+		);
+	});
+
+	test("仅有视频轨（media-video-*）时不误配", () => {
+		const { document: doc } = parseHTML("<html><body></body></html>");
+		(doc.defaultView as any).performance = {
+			getEntriesByType: () => [
+				{
+					name: "https://v26-web.douyinvod.com/x/media-video-hvc1/?mime_type=video_mp4",
+					startTime: 100,
+				},
+			],
+		};
+		expect(collectDouyinActiveAudioUrl(doc as unknown as Document)).toBeNull();
+	});
 });

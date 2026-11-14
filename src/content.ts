@@ -396,9 +396,14 @@ declare global {
 				})
 					.then((aweme) => {
 						if (!aweme?.audioUrl) {
+							// 换轨失败（未捕获到播放中的音轨）给可操作提示；
+							// 其余场景保持通用文案
 							sendResponse({
 								success: false,
-								error: "未获取到音频地址（图集或页面数据不可读）",
+								error:
+									request.audioSource === "video"
+										? "换轨失败：未捕获到正在播放的视频音轨。请让视频播放几秒后重试「换轨重转」"
+										: "未获取到音频地址（图集或页面数据不可读）",
 							});
 							return;
 						}
