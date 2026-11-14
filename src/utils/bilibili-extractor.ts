@@ -481,7 +481,11 @@ export async function extractBilibiliStructuredContent(
 	const chaptersMarkdown = buildBilibiliChaptersMarkdown(chapters);
 	const description =
 		viewData.desc || readMetaContent(doc, 'meta[name="description"]') || "";
+	// 多 P 合集：view 接口的 title 是合集名（BV 级），当前分 P 的真实标题
+	// 在 pages[page-1].part——单 P 时 part 即 BV 标题，行为不变；多 P 时
+	// 用分 P 名（文件名/标题/frontmatter 全链由此变量驱动）
 	const title =
+		resolvedPage.part ||
 		viewData.title ||
 		readMetaContent(doc, 'meta[property="og:title"]') ||
 		doc.title ||
