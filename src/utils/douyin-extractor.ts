@@ -312,16 +312,33 @@ export function collectDouyinActiveAudioUrl(doc: Document): string | null {
 /**
  * 向 background 查询本 tab 网络层最近捕获的音频轨 URL（webRequest 观察，
  * 不受页面 performance buffer 溢出影响）。content script 专用。
+ * maxAgeMs：只接受该窗口内的记录——网络层 URL 不含 aweme_id，靠"记录
+ * 新鲜度"保证它属于当前正在播放的视频（错轨比报错更糟）。
  */
-async function fetchActiveAudioTrackFromBackground(): Promise<string | null> {
+async function fetchActiveAudioTrackFromBackground(
+	maxAgeMs: number,
+): Promise<string | null> {
 	try {
 		const resp = (await browser.runtime.sendMessage({
 			action: "getActiveMediaAudioTrack",
+			maxAgeMs,
 		})) as { success?: boolean; url?: string | null } | undefined;
 		return resp?.success ? resp.url ?? null : null;
 	} catch {
 		return null;
 	}
+}
+
+/** 换轨接受的网络层记录窗口：用户明确动作，容忍"刚播过"的记录。 */
+export const VIDEO_TRACK_MAX_AGE_MS = 10 * 60 * 1000;
+/** auto 兜底的窗口：自动流程更保守，只信"正在播/刚在播"。 */
+export const AUTO_TRACK_MAX_AGE_MS = 3 * 60 * 1000;
+
+/** 无接口数据时的热词原料兜底：页面标题（og:title 优先）。 */
+function fallbackPromptParts(doc: Document): string[] {
+	const og = doc.querySelector('meta[property="og:title"]')?.getAttribute("content");
+	const title = (og || doc.title || "").trim();
+	return title ? [title.slice(0, 200)] : [];
 }
 
 export function extractDouyinAwemeInfo(
@@ -933,41 +950,75 @@ export async function collectDouyinAwemeAudio(
 	const info = aweme
 		? extractDouyinAwemeInfo(aweme, { audioSource: options?.audioSource })
 		: null;
-	if (!info) return null;
-	// 换轨兜底：接口数据无真视频流（群聊/搜索/精选降级数据 play_addr 是
-	// mp3）时，抓播放器实际在用的 DASH 音频轨——含人声+BGM 混合的真实
-	// 音轨（fMP4/AAC）。两级来源：performance 资源表（快，但 buffer 250
-	// 条会被挤爆）→ background webRequest 网络层记录（播放过就一定有）。
-	// 全部失手时返回 null 让上层明确报错，而非静默回落 BGM 轨——那会让
-	// 用户误以为换轨成功但内容依旧错误。
-	if (
-		options?.audioSource === "video" &&
-		!info.videoTrackAvailable &&
-		!info.isImageAlbum
-	) {
+	// === 播放器活跃音轨（数据无关的兜底源） ===
+	// 抓播放器实际在用的 DASH 音频轨（douyinvod media-audio-*，GET 返回
+	// 完整 fMP4，人声+BGM 混合）。两级：performance 资源表（buffer 250 条
+	// 会被挤爆）→ background webRequest 网络层（播放过就一定有）。
+	// 关键：不依赖接口数据——群聊分享等入口在页面重开后没有任何数据接口
+	// （aweme 数据只存在于群聊消息响应里），换轨必须在此路径也可用。
+	const grabActiveAudioTrack = async (): Promise<string | null> => {
 		let activeUrl = collectDouyinActiveAudioUrl(doc);
 		if (!activeUrl) {
-			activeUrl = await fetchActiveAudioTrackFromBackground();
+			activeUrl = await fetchActiveAudioTrackFromBackground(
+				options?.audioSource === "video"
+					? VIDEO_TRACK_MAX_AGE_MS
+					: AUTO_TRACK_MAX_AGE_MS,
+			);
 		}
-		if (activeUrl) {
+		return activeUrl;
+	};
+	const activeAudioResult = (audioUrl: string, durationSec: number, promptParts: string[]) => ({
+		awemeId,
+		audioUrl,
+		audioMime: "audio/mp4",
+		audioExt: "m4a",
+		sizeBytes: 0,
+		durationSec,
+		promptParts,
+		audioSource: "video" as const,
+		videoTrackAvailable: true,
+	});
+
+	if (options?.audioSource === "video") {
+		// 数据有真视频流（详情页 detail 接口）时优先用（URL 稳定含 size）
+		if (info?.videoTrackAvailable) {
 			return {
 				awemeId: info.awemeId,
-				audioUrl: activeUrl,
-				audioMime: "audio/mp4",
-				audioExt: "m4a",
-				sizeBytes: 0,
+				audioUrl: info.audioUrl,
+				audioMime: info.audioMime,
+				audioExt: info.audioExt,
+				sizeBytes: info.audioSizeBytes,
 				durationSec: info.durationMs / 1000,
-				promptParts: [
-					info.title,
-					info.author,
-					info.description.slice(0, 200),
-				],
-				audioSource: "video",
-				videoTrackAvailable: true,
+				promptParts: [info.title, info.author, info.description.slice(0, 200)],
+				audioSource: info.audioSource,
+				videoTrackAvailable: info.videoTrackAvailable,
 			};
 		}
-		// 视频非图集但两级兜底都未抓到音轨（页面从未播放过该视频）：
-		// 明确失败，调用方据此提示"播放视频后重试"
+		// 无数据/降级数据（info 为 null 或 play_addr 是 mp3）：图集已知时
+		// 不换轨（没有视频音轨）；否则抓活跃音轨——全部失手返回 null 让
+		// 上层明确报错，而非静默回落 BGM 造成换轨成功假象
+		if (info?.isImageAlbum) return null;
+		const activeUrl = await grabActiveAudioTrack();
+		if (activeUrl) {
+			return activeAudioResult(
+				activeUrl,
+				info ? info.durationMs / 1000 : 0,
+				info
+					? [info.title, info.author, info.description.slice(0, 200)]
+					: fallbackPromptParts(doc),
+			);
+		}
+		return null;
+	}
+
+	// auto：原声轨（music）优先。无任何接口数据时（群聊分享页面重开）
+	// 兜底活跃音轨——比直接失败好：视频正在播就能转出正确内容，且音轨
+	// 来源透明标注为"视频混合轨"
+	if (!info) {
+		const activeUrl = await grabActiveAudioTrack();
+		if (activeUrl) {
+			return activeAudioResult(activeUrl, 0, fallbackPromptParts(doc));
+		}
 		return null;
 	}
 	return {

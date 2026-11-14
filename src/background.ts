@@ -748,13 +748,19 @@ browser.runtime.onMessage.addListener(
 
 			if (typedRequest.action === "getActiveMediaAudioTrack") {
 				// 换轨重转兜底：返回本 tab 最近捕获的 douyinvod 音频轨 URL
-				// （webRequest 网络层记录，不受页面 performance buffer 溢出影响）
+				// （webRequest 网络层记录，不受页面 performance buffer 溢出影响）。
+				// maxAgeMs：调用方的新鲜度窗口（防同 tab 前一个视频的错轨）
 				const tabId = sender.tab?.id;
 				if (tabId == null) {
 					sendResponse({ success: false, error: "No tab ID" });
 					return true;
 				}
-				getActiveAudioTrackUrl(tabId)
+				const maxAgeMs =
+					typeof (typedRequest as { maxAgeMs?: unknown }).maxAgeMs ===
+					"number"
+						? (typedRequest as unknown as { maxAgeMs: number }).maxAgeMs
+						: undefined;
+				getActiveAudioTrackUrl(tabId, maxAgeMs)
 					.then((url) => {
 						sendResponse({ success: true, url });
 					})

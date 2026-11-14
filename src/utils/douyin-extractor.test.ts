@@ -198,12 +198,12 @@ describe("parseWebVttCues", () => {
 	});
 });
 
-function makeDoc(url: string, ssrData?: unknown) {
+function makeDoc(url: string, ssrData?: unknown, headExtra = "") {
 	const ssrScript = ssrData
 		? `<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">${JSON.stringify(ssrData)}</script>`
 		: "";
 	const { document: doc } = parseHTML(
-		`<html><head><title>Douyin</title>${ssrScript}</head><body></body></html>`,
+		`<html><head><title>Douyin</title>${headExtra}${ssrScript}</head><body></body></html>`,
 	);
 	Object.defineProperty(doc, "URL", { value: url, configurable: true });
 	return doc as unknown as Document;
@@ -517,6 +517,66 @@ describe("collectDouyinAwemeAudio（SSR/桥合并）", () => {
 		cleanup();
 		expect(audio?.audioUrl).toBe(AWEME.music.play_url.url_list[0]);
 		expect(audio?.durationSec).toBe(90);
+	});
+
+	const ACTIVE_URL =
+		"https://v26-web.douyinvod.com/aa4e/media-audio-und-mp4a/?a=6383&mime_type=video_mp4";
+
+	/** 数据源全空（群聊分享视频页面重开后的真实形态：无任何数据接口） */
+	function mockNoAwemeData(activeUrl?: string | null) {
+		const sendMessage = vi.mocked(browser.runtime.sendMessage);
+		const calls: any[] = [];
+		sendMessage.mockImplementation(async (message: any) => {
+			calls.push(message);
+			if (message.action === "fetchDouyinBridgeData") return { aweme: null };
+			if (message.action === "fetchDouyinFeedApi") return { success: false };
+			if (message.action === "getActiveMediaAudioTrack") {
+				return { success: true, url: activeUrl ?? null };
+			}
+			throw new Error(`unexpected ${message.action}`);
+		});
+		return { calls };
+	}
+
+	function noDataDoc() {
+		return makeDoc(
+			"https://www.douyin.com/jingxuan?modal_id=7669413824977954801",
+			{},
+			`<meta property="og:title" content="人生代代无穷已 #诗词">`,
+		);
+	}
+
+	test("换轨 + 数据全空：网络层音轨兜底（数据无关），og:title 做热词", async () => {
+		const { calls } = mockNoAwemeData(ACTIVE_URL);
+		const audio = await collectDouyinAwemeAudio(noDataDoc(), "7669413824977954801", {
+			audioSource: "video",
+		});
+		cleanup();
+		expect(audio?.audioUrl).toBe(ACTIVE_URL);
+		expect(audio?.audioSource).toBe("video");
+		expect(audio?.videoTrackAvailable).toBe(true);
+		expect(audio?.durationSec).toBe(0);
+		expect(audio?.promptParts.join("")).toContain("人生代代无穷已");
+		// 换轨窗口（10 分钟）已随请求透传给 background
+		const query = calls.find((c) => c.action === "getActiveMediaAudioTrack");
+		expect(query?.maxAgeMs).toBe(10 * 60 * 1000);
+	});
+
+	test("auto + 数据全空：活跃音轨兜底（更保守的 3 分钟窗口），来源标 video", async () => {
+		const { calls } = mockNoAwemeData(ACTIVE_URL);
+		const audio = await collectDouyinAwemeAudio(noDataDoc(), "7669413824977954801");
+		cleanup();
+		expect(audio?.audioUrl).toBe(ACTIVE_URL);
+		expect(audio?.audioSource).toBe("video");
+		const query = calls.find((c) => c.action === "getActiveMediaAudioTrack");
+		expect(query?.maxAgeMs).toBe(3 * 60 * 1000);
+	});
+
+	test("auto + 数据全空 + 无活跃音轨：明确失败（null），不回落", async () => {
+		mockNoAwemeData(null);
+		const audio = await collectDouyinAwemeAudio(noDataDoc(), "7669413824977954801");
+		cleanup();
+		expect(audio).toBeNull();
 	});
 });
 

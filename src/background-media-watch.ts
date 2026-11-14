@@ -109,15 +109,20 @@ export function initMediaAudioWatch(): void {
 	});
 }
 
-/** 查询指定 tab 最近捕获的音频轨 URL（无记录/超龄返回 null）。 */
-export async function getActiveAudioTrackUrl(tabId: number): Promise<string | null> {
+/** 查询指定 tab 最近捕获的音频轨 URL（无记录/超龄返回 null）。
+ * maxAgeMs：可选的新鲜度窗口（默认签名时效 4h）——调用方为防错轨
+ * （URL 不含 aweme_id，记录可能属于同 tab 前一个视频）会传更短的窗口。 */
+export async function getActiveAudioTrackUrl(
+	tabId: number,
+	maxAgeMs: number = ACTIVE_AUDIO_TRACK_TTL_MS,
+): Promise<string | null> {
 	await restoreTracks();
 	const list = tracksByTab.get(tabId);
 	if (!list?.length) return null;
 	const now = Date.now();
 	for (let i = list.length - 1; i >= 0; i--) {
 		const entry = list[i];
-		if (now - entry.ts <= ACTIVE_AUDIO_TRACK_TTL_MS) return entry.url;
+		if (now - entry.ts <= maxAgeMs) return entry.url;
 	}
 	return null;
 }
