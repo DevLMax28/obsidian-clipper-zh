@@ -482,10 +482,15 @@ export async function extractBilibiliStructuredContent(
 	const description =
 		viewData.desc || readMetaContent(doc, 'meta[name="description"]') || "";
 	// 多 P 合集：view 接口的 title 是合集名（BV 级），当前分 P 的真实标题
-	// 在 pages[page-1].part——单 P 时 part 即 BV 标题，行为不变；多 P 时
-	// 用分 P 名（文件名/标题/frontmatter 全链由此变量驱动）
+	// 在 pages[page-1].part——分 P 名**有信息量**时优先（文件名/标题/
+	// frontmatter 全链由此变量驱动）。"P1"/纯数字这类默认命名无信息量
+	// （UP 主用默认文件名上传、B 站将其记为分 P 名，单 P 视频尤其常见，
+	// 实测小Lin说 BV11o4y1s7VY 单 P part="P1" 真名在合集 title），回退
+	// 合集名，否则全链产出 "P1" 文件名
+	const partName = resolvedPage.part?.trim() || "";
+	const partInformative = partName !== "" && !/^[Pp]?\d+$/.test(partName);
 	const title =
-		resolvedPage.part ||
+		(partInformative ? partName : "") ||
 		viewData.title ||
 		readMetaContent(doc, 'meta[property="og:title"]') ||
 		doc.title ||

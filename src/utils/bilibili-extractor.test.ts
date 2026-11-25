@@ -1369,3 +1369,73 @@ test("多 P 合集的标题用当前分 P 名而非合集名", async () => {
 	expect(content?.title).toBe("第二集 细胞");
 	expect(content?.cid).toBe(222);
 });
+
+test("分 P 名是无信息量默认命名（P1/纯数字）时回退合集名", async () => {
+	// 实测小Lin说 BV11o4y1s7VY：单 P 视频，UP 主用默认文件名上传，
+	// part="P1" 而真标题在合集 title——按 part 优先会产出 "P1" 文件名
+	const sendMessage = vi.mocked(browser.runtime.sendMessage);
+	sendMessage.mockReset();
+	sendMessage.mockImplementation(async (message: any) => {
+		if (
+			message.action === "fetchBilibiliJson" &&
+			message.url.includes("/x/web-interface/view")
+		) {
+			return {
+				success: true,
+				data: {
+					code: 0,
+					data: {
+						aid: 456,
+						bvid: "BV11o4y1s7VY",
+						title: "我是如何快速学习一个领域的",
+						desc: "分享一个对学习工作非常有帮助的小诀窍",
+						cid: 111,
+						pages: [{ page: 1, cid: 111, duration: 1000, part: "P1" }],
+					},
+				},
+			};
+		}
+		if (
+			message.action === "fetchBilibiliJson" &&
+			message.url.includes("/x/web-interface/nav")
+		) {
+			return {
+				success: true,
+				data: {
+					code: 0,
+					data: {
+						wbi_img: {
+							img_url:
+								"https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+							sub_url:
+								"https://i0.hdslb.com/bfs/wbi/4932caff0ff74675b6ecd3d1519e7b76.png",
+						},
+					},
+				},
+			};
+		}
+		if (
+			message.action === "fetchBilibiliJson" &&
+			message.url.includes("/x/player/")
+		) {
+			return {
+				success: true,
+				data: { code: 0, data: { subtitle: { subtitles: [] }, login_mid: 0 } },
+			};
+		}
+		throw new Error(
+			`Unexpected message ${message.action}: ${message.url || ""}`,
+		);
+	});
+	const { document: doc } = parseHTML(
+		"<html><head><title>Bilibili</title></head><body></body></html>",
+	);
+	Object.defineProperty(doc, "URL", {
+		value: "https://www.bilibili.com/video/BV11o4y1s7VY/",
+		configurable: true,
+	});
+	const content = await extractBilibiliStructuredContent(
+		doc as unknown as Document,
+	);
+	expect(content?.title).toBe("我是如何快速学习一个领域的");
+});
