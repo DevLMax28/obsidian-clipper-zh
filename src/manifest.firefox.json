@@ -3,7 +3,7 @@
 	"default_locale": "en",
 	"name": "obsidian-clipper-zh",
 	"homepage_url": "https://github.com/cliff-max/obsidian-clipper-zh",
-	"version": "1.6.0",
+	"version": "1.6.1",
 	"description": "Save and highlight web pages for Obsidian, with enhanced support for Chinese platforms (Bilibili, WeChat, Feishu) and bilingual YouTube transcripts.",
 	"permissions": [
 		"activeTab",

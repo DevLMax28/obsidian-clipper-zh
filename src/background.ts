@@ -135,7 +135,13 @@ async function disableYouTubeEmbedRule(): Promise<void> {
 }
 
 // Firefox: webRequest listener to rewrite Referer on Bilibili embeds.
-if (browser.webRequest?.onBeforeSendHeaders) {
+// 仅 Firefox 注册：Chrome MV3 普通安装的扩展没有 webRequestBlocking 权限
+// （该权限仅限企业 forcelist），注册 blocking 监听器会在每次启动时报权限
+// 错误；Chrome 的嵌入播放器 Referer 改写走下方 DNR 会话规则，等价覆盖。
+const isFirefoxRuntime =
+	typeof navigator !== "undefined" &&
+	navigator.userAgent.toLowerCase().includes("firefox");
+if (isFirefoxRuntime && browser.webRequest?.onBeforeSendHeaders) {
 	browser.webRequest.onBeforeSendHeaders.addListener(
 		(details) => {
 			const headers = (details.requestHeaders || []).filter(
