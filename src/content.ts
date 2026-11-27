@@ -23,6 +23,7 @@ import {
 } from "./utils/bilibili-extractor";
 import {
 	collectDouyinAwemeAudio,
+	douyinActiveVideoSignature,
 	extractDouyinStructuredContent,
 	isDouyinSiteUrl,
 	resolveDouyinViewingContextDeep,
@@ -379,9 +380,9 @@ declare global {
 			}
 
 			if (request.action === "getDouyinAwemeData") {
-				// background 转写任务请求当前视频的音频元数据（原声/播放地址）。
-				// 数据来自页面 XHR 桥（按 awemeId 精确解析），与页面形态无关，
-				// 故抖音站内任意页面均放行
+				// background 转写任务请求当前视频的音频元数据（候选音源）。
+				// 数据来自页面内联数据/播放器组件数据/页面 XHR 桥，与页面形态
+				// 无关，故抖音站内任意页面均放行
 				const awemeId = String(request.awemeId || "");
 				if (!isDouyinSiteUrl(document.URL) || !awemeId) {
 					sendResponse({
@@ -390,19 +391,25 @@ declare global {
 					});
 					return true;
 				}
+				const excludeKind = ["dash", "stream", "music"].includes(
+					String(request.excludeKind || ""),
+				)
+					? request.excludeKind
+					: undefined;
 				collectDouyinAwemeAudio(document, awemeId, {
 					audioSource:
 						request.audioSource === "video" ? "video" : "auto",
+					excludeKind,
 				})
 					.then((aweme) => {
-						if (!aweme?.audioUrl) {
-							// 换轨失败（未捕获到播放中的音轨）给可操作提示；
+						if (!aweme) {
+							// 换轨失败（排除上次的源后已无其他音源）给可操作提示；
 							// 其余场景保持通用文案
 							sendResponse({
 								success: false,
 								error:
 									request.audioSource === "video"
-										? "换轨失败：未捕获到正在播放的视频音轨。请让视频播放几秒后重试「换轨重转」"
+										? "换轨失败：没有其他可用音轨。请刷新页面并让视频播放几秒后重试"
 										: "未获取到音频地址：请让视频播放几秒后重试（页面无可用音频数据）",
 							});
 							return;
@@ -606,6 +613,8 @@ declare global {
 							extractedContent.transcriptText =
 								douyinContent.transcriptText;
 							extractedContent.awemeId = douyinContent.awemeId;
+							// 该视频的规范地址：feed/弹窗入口下页面 URL 不指向单个视频
+							extractedContent.awemeUrl = douyinContent.awemeUrl;
 						}
 
 						// Create a new DOMParser
@@ -1029,8 +1038,8 @@ declare global {
  * 无字幕视频自动探测：视频页稳定后跑一次提取器（与剪藏同链路），
  * "需 AI 转写"标记无需先剪藏即写入，浮层按钮自动出现。
  * 每个 bvid/awemeId 每页面生命周期只探测一次，接口代价与一次剪藏相当。
- * 抖音侧不按入口页分类：任意站内页（搜索/主页模态/分享落地/feed/详情）
- * 只要 resolveDouyinViewingContext 判定出"正在观看单个视频"即探测。
+ * 抖音侧不按入口页分类：任意站内页只要判定出"正在观看单个视频"即探测；
+ * 沉浸式 feed 切换视频不改 URL，靠主位 video 的变化触发重新探测。
  */
 function scheduleTranscribeAutoProbe(): void {
 	const probed = new Set<string>();
@@ -1067,9 +1076,18 @@ function scheduleTranscribeAutoProbe(): void {
 	};
 	schedule();
 	let lastHref = location.href;
+	let lastVideoSignature = isDouyinSiteUrl(location.href)
+		? douyinActiveVideoSignature(document)
+		: "";
 	setInterval(() => {
-		if (location.href === lastHref) return;
+		const hrefChanged = location.href !== lastHref;
+		const signature = isDouyinSiteUrl(location.href)
+			? douyinActiveVideoSignature(document)
+			: "";
+		const videoChanged = signature !== lastVideoSignature && signature !== "";
+		if (!hrefChanged && !videoChanged) return;
 		lastHref = location.href;
+		lastVideoSignature = signature;
 		if (
 			isBilibiliVideoUrl(location.href) ||
 			isDouyinSiteUrl(location.href)

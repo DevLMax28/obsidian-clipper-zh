@@ -768,26 +768,271 @@ describe("startTranscribeTask (douyin)", () => {
 		return { calls, store, deps: { ...deps, ...overrides } };
 	}
 
+	const douyinInput = (overrides: Record<string, any> = {}) => ({
+		platform: "douyin" as const,
+		awemeId: "7001",
+		tabId: 7,
+		settings: SETTINGS as any,
+		...overrides,
+	});
+
+	/** 构造只含 moov/mvhd 的最小 mp4：时长指纹校验用 */
+	function mp4WithDuration(durationSec: number): ArrayBuffer {
+		const u32 = (n: number) => {
+			const b = new Uint8Array(4);
+			new DataView(b.buffer).setUint32(0, n >>> 0);
+			return b;
+		};
+		const box = (type: string, ...parts: Uint8Array[]) => {
+			const body = parts.reduce<ArrayBuffer>(
+				(acc, part) => {
+					const out = new Uint8Array(acc.byteLength + part.length);
+					out.set(new Uint8Array(acc));
+					out.set(part, acc.byteLength);
+					return out.buffer;
+				},
+				new ArrayBuffer(0),
+			);
+			const out = new Uint8Array(8 + body.byteLength);
+			new DataView(out.buffer).setUint32(0, 8 + body.byteLength);
+			for (let i = 0; i < 4; i += 1) out[4 + i] = type.charCodeAt(i);
+			out.set(new Uint8Array(body), 8);
+			return out;
+		};
+		const mvhd = box(
+			"mvhd",
+			new Uint8Array(4),
+			u32(0),
+			u32(0),
+			u32(1000),
+			u32(Math.round(durationSec * 1000)),
+		);
+		const ftyp = box("ftyp", new Uint8Array(8));
+		const moov = box("moov", mvhd);
+		const all = new Uint8Array(ftyp.length + moov.length);
+		all.set(ftyp);
+		all.set(moov, ftyp.length);
+		return all.buffer;
+	}
+
+	const dash = (url: string, verify = false, size = 1161373) => ({
+		kind: "dash",
+		audioSource: "video",
+		urls: [url],
+		audioMime: "audio/mp4",
+		audioExt: "m4a",
+		sizeBytes: size,
+		verifyDuration: verify,
+	});
+	const stream = (url: string, size = 4821577) => ({
+		kind: "stream",
+		audioSource: "video",
+		urls: [url],
+		audioMime: "video/mp4",
+		audioExt: "mp4",
+		sizeBytes: size,
+		verifyDuration: false,
+	});
+	const music = (url: string) => ({
+		kind: "music",
+		audioSource: "music",
+		urls: [url],
+		audioMime: "audio/mpeg",
+		audioExt: "mp3",
+		sizeBytes: 900000,
+		verifyDuration: false,
+	});
+
 	test("single-block download, prompt from aweme, cache under dy key", async () => {
 		const { deps, calls, store } = douyinDeps();
-		await startTranscribeTask(
-			{
-				platform: "douyin",
-				awemeId: "7001",
-				tabId: 7,
-				settings: SETTINGS as any,
-			},
-			deps,
-		);
+		await startTranscribeTask(douyinInput(), deps);
 		const task = store.get("transcribeTask:dy:7001");
 		expect(task.status).toBe("done");
 		expect(task.chunkPlan).toHaveLength(1);
 		expect(calls.transcribe).toHaveLength(2);
 		const final = store.get("dyTranscript:7001");
-		expect(final.schemaVersion).toBe(2);
+		expect(final.schemaVersion).toBe(3);
 		expect(final.segments).toHaveLength(2);
 		// 热词来自页面元数据
 		expect(calls.prompts[0]).toContain("抖音标题");
+	});
+
+	test("audioSource/excludeKind are passed through to the page (regression)", async () => {
+		// 历史 bug：这里只传了 id 和 tabId，换轨重转到不了页面侧——
+		// 点"换轨重转"转的还是同一条 music 轨
+		const requests: any[] = [];
+		const { deps } = douyinDeps({
+			fetchDouyinAweme: async (...args: any[]) => {
+				requests.push(args);
+				return {
+					awemeId: "7001",
+					durationSec: 90,
+					promptParts: [],
+					sources: [music("https://x/m.mp3")],
+					audioUrl: "https://x/m.mp3",
+					audioMime: "audio/mpeg",
+					audioExt: "mp3",
+					sizeBytes: 1,
+					audioSource: "music",
+				};
+			},
+		});
+		await startTranscribeTask(
+			douyinInput({ audioSource: "video", excludeKind: "music" }),
+			deps,
+		);
+		expect(requests[0]).toEqual([7, "7001", "video", "music"]);
+	});
+
+	test("candidate order: the video's own audio track wins over the music track", async () => {
+		const downloaded: string[] = [];
+		const { deps, calls, store } = douyinDeps({
+			fetchDouyinAweme: async () => ({
+				awemeId: "7001",
+				durationSec: 182.647,
+				promptParts: [],
+				sources: [
+					dash("https://v26-web.douyinvod.com/audio/media-audio-und-mp4a/"),
+					stream("https://v26-web.douyinvod.com/muxed.mp4"),
+					music("https://lf26-music-east.douyinstatic.com/obj/ies-music-hj/760.mp3"),
+				],
+				audioUrl: "https://v26-web.douyinvod.com/audio/media-audio-und-mp4a/",
+				audioMime: "audio/mp4",
+				audioExt: "m4a",
+				sizeBytes: 1161373,
+				audioSource: "video",
+			}),
+			downloadDouyinAudio: async (url: string) => {
+				downloaded.push(url);
+				return mp4WithDuration(182.649);
+			},
+		});
+		await startTranscribeTask(douyinInput(), deps);
+		// 只下载了独立音轨，music 轨（实测是截短的原声/BGM）根本没碰
+		expect(downloaded).toEqual([
+			"https://v26-web.douyinvod.com/audio/media-audio-und-mp4a/",
+		]);
+		expect(calls.transcribe.length).toBeGreaterThan(0);
+		const final = store.get("dyTranscript:7001");
+		expect(final.audioSource).toBe("video");
+		expect(final.audioKind).toBe("dash");
+	});
+
+	test("unattributed network track is verified by duration: neighbor's track skipped", async () => {
+		// 同 tab 预加载了相邻视频的音轨（127.4s），比当前视频（182.6s）的更新
+		const downloaded: string[] = [];
+		const { deps, store } = douyinDeps({
+			fetchDouyinAweme: async () => ({
+				awemeId: "7001",
+				durationSec: 182.647,
+				promptParts: [],
+				sources: [
+					dash("https://v11-weba.douyinvod.com/next/media-audio-und-mp4a/", true, 0),
+					dash("https://v26-web.douyinvod.com/current/media-audio-und-mp4a/", true, 0),
+				],
+				audioUrl: "https://v11-weba.douyinvod.com/next/media-audio-und-mp4a/",
+				audioMime: "audio/mp4",
+				audioExt: "m4a",
+				sizeBytes: 0,
+				audioSource: "video",
+			}),
+			downloadDouyinAudio: async (url: string) => {
+				downloaded.push(url);
+				return mp4WithDuration(url.includes("/next/") ? 127.408 : 182.649);
+			},
+		});
+		await startTranscribeTask(douyinInput(), deps);
+		expect(downloaded).toEqual([
+			"https://v11-weba.douyinvod.com/next/media-audio-und-mp4a/",
+			"https://v26-web.douyinvod.com/current/media-audio-und-mp4a/",
+		]);
+		expect(store.get("dyTranscript:7001").segments.length).toBeGreaterThan(0);
+		expect(store.get("transcribeTask:dy:7001").audioUrl).toContain("/current/");
+	});
+
+	test("no track matches the expected duration: readable failure, never another video's audio", async () => {
+		const { deps, store } = douyinDeps({
+			fetchDouyinAweme: async () => ({
+				awemeId: "7001",
+				durationSec: 182.647,
+				promptParts: [],
+				sources: [dash("https://v11-weba.douyinvod.com/next/media-audio-und-mp4a/", true, 0)],
+				audioUrl: "https://v11-weba.douyinvod.com/next/media-audio-und-mp4a/",
+				audioMime: "audio/mp4",
+				audioExt: "m4a",
+				sizeBytes: 0,
+				audioSource: "video",
+			}),
+			downloadDouyinAudio: async () => mp4WithDuration(127.408),
+		});
+		await startTranscribeTask(douyinInput(), deps);
+		expect(deps.notify).toHaveBeenCalledWith(
+			expect.stringContaining("未找到当前视频的音轨"),
+		);
+		expect(store.get("transcribeTask:dy:7001")?.status).toBe("failed");
+		expect(store.get("dyTranscript:7001")).toBeUndefined();
+	});
+
+	test("a failed url falls through to the next candidate url, then the next candidate", async () => {
+		const { deps, calls, store } = douyinDeps({
+			fetchDouyinAweme: async () => ({
+				awemeId: "7001",
+				durationSec: 90,
+				promptParts: [],
+				sources: [
+					{ ...dash("https://cdn-a/audio/"), urls: ["https://cdn-a/audio/", "https://www.douyin.com/aweme/v1/play/?file_id=x"] },
+					stream("https://v.douyin.com/muxed.mp4"),
+				],
+				audioUrl: "https://cdn-a/audio/",
+				audioMime: "audio/mp4",
+				audioExt: "m4a",
+				sizeBytes: 100,
+				audioSource: "video",
+			}),
+			downloadDouyinAudio: async (url: string) => {
+				if (url === "https://cdn-a/audio/") throw new Error("403");
+				return mp4WithDuration(90);
+			},
+		});
+		await startTranscribeTask(douyinInput(), deps);
+		expect(calls.transcribe.length).toBeGreaterThan(0);
+		expect(store.get("transcribeTask:dy:7001").audioUrl).toBe(
+			"https://www.douyin.com/aweme/v1/play/?file_id=x",
+		);
+	});
+
+	test("legacy music-track cache is not trusted: auto re-transcribes from the video's audio", async () => {
+		// 旧版策略留下的"完整"成品（music 轨转出的歌词）不能挡住重新转写
+		const { deps, calls, store } = douyinDeps();
+		store.set("dyTranscript:7001", {
+			schemaVersion: 2,
+			model: "Qwen/Qwen3-ASR-1.7B",
+			segments: [{ startSec: 0, durationSec: 30, text: "想起了当年的事" }],
+			createdAt: Date.now(),
+			audioSource: "music",
+		});
+		await startTranscribeTask(douyinInput(), deps);
+		expect(calls.transcribe.length).toBeGreaterThan(0);
+		expect(store.get("dyTranscript:7001").segments[0].text).not.toBe(
+			"想起了当年的事",
+		);
+	});
+
+	test("trusted video-audio cache short-circuits an auto start", async () => {
+		const { deps, calls, store } = douyinDeps();
+		store.set("dyTranscript:7001", {
+			schemaVersion: 3,
+			model: "Qwen/Qwen3-ASR-1.7B",
+			segments: [{ startSec: 0, durationSec: 30, text: "视频人声" }],
+			createdAt: Date.now(),
+			audioSource: "video",
+			audioKind: "dash",
+		});
+		await startTranscribeTask(douyinInput(), deps);
+		expect(calls.transcribe).toHaveLength(0);
+		expect(deps.notify).toHaveBeenCalledWith(
+			expect.stringContaining("已有 AI 转写字幕"),
+		);
 	});
 
 	test("rejects over-length videos with readable notice", async () => {

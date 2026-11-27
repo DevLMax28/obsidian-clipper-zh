@@ -49,6 +49,7 @@ function escapeRegExp(value: string): string {
 async function withDouyinReferer<T>(
 	url: string,
 	doFetch: () => Promise<T>,
+	extraHeaders: Array<{ header: string; value: string }> = [],
 ): Promise<T> {
 	const dnr = (globalThis as any).chrome?.declarativeNetRequest;
 	if (!dnr?.updateSessionRules) {
@@ -72,6 +73,11 @@ async function withDouyinReferer<T>(
 							operation: "set",
 							value: "https://www.douyin.com/",
 						},
+						...extraHeaders.map((item) => ({
+							header: item.header,
+							operation: "set" as const,
+							value: item.value,
+						})),
 					],
 				},
 				condition: {
@@ -144,6 +150,14 @@ export async function fetchDouyinCaptionDirect(url: string): Promise<string> {
 	});
 }
 
+/**
+ * 移动端 UA：公开 feed 接口按 UA 区分端——桌面 UA 返回 status_code=2154 的
+ * 空列表（实测），移动 UA 才给数据。fetch 不允许直接设置 User-Agent，
+ * 经 declarativeNetRequest 改写。
+ */
+const DOUYIN_FEED_MOBILE_UA =
+	"Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+
 /** 抖音移动端 feed 接口（免签名免 cookie 的公开详情兜底）。 */
 export async function fetchDouyinFeedApiDirect(
 	awemeId: string,
@@ -151,49 +165,68 @@ export async function fetchDouyinFeedApiDirect(
 	const url = `https://api5-normal-c-hl.amemv.com/aweme/v1/feed/?aweme_id=${encodeURIComponent(
 		awemeId,
 	)}&aid=1128`;
-	return withDouyinReferer(url, async () => {
-		const response = await fetch(url, {
-			method: "GET",
-			cache: "no-store",
-			headers: { Referer: "https://www.douyin.com/" },
-		});
-		if (!response.ok) {
-			throw new Error(
-				`Douyin feed api failed with status ${response.status}`,
-			);
-		}
-		return await response.json();
-	});
+	return withDouyinReferer(
+		url,
+		async () => {
+			const response = await fetch(url, {
+				method: "GET",
+				cache: "no-store",
+				headers: { Referer: "https://www.douyin.com/" },
+			});
+			if (!response.ok) {
+				throw new Error(
+					`Douyin feed api failed with status ${response.status}`,
+				);
+			}
+			return await response.json();
+		},
+		[{ header: "User-Agent", value: DOUYIN_FEED_MOBILE_UA }],
+	);
+}
+
+/** 候选音源：同一文件的多个地址依次尝试（见 utils/douyin-extractor）。 */
+export interface DouyinAudioCandidate {
+	kind: "dash" | "stream" | "music";
+	audioSource: "music" | "video";
+	urls: string[];
+	audioMime: string;
+	audioExt: string;
+	sizeBytes: number;
+	/** 地址不含视频标识（网络层捕获）：需按时长指纹校验归属 */
+	verifyDuration: boolean;
 }
 
 /** 转写用的抖音音频元数据（由视频页 content script 从页面数据解析）。 */
 export interface DouyinAwemeAudio {
 	awemeId: string;
-	/** 原声轨（music.play_url）优先，回退视频本身（play_addr， muxed mp4） */
+	/** 预期时长（秒），0 = 未知 */
+	durationSec: number;
+	/** 热词上下文原料：标题/作者/简介 */
+	promptParts: string[];
+	/** 按优先级排好的候选源 */
+	sources?: DouyinAudioCandidate[];
+	// ── 兼容字段（无候选列表时的单一地址） ──
 	audioUrl: string;
 	audioMime: string;
 	audioExt: string;
 	/** 服务端未给体积时传 0（整段下载按上限校验） */
 	sizeBytes: number;
-	durationSec: number;
-	/** 热词上下文原料：标题/作者/简介 */
-	promptParts: string[];
-	/** 实际选中的音轨来源（music 原声 / video 混合轨），重转时据此切换 */
+	/** 实际选中的音轨来源（music / video） */
 	audioSource?: "music" | "video";
-	/** 无真视频流时换轨重转不可用（图集或搜索降级数据） */
+	/** 无视频自带的声音时换轨不可用（图集或彻底无数据） */
 	videoTrackAvailable?: boolean;
 }
 
 /**
  * 向视频页 content script 请求当前 aweme 的音频元数据。
  * 页面关闭/无响应时给出可读错误（转写宿主依赖视频页保持打开）。
- * audioSource="video"：视频混合轨优先（music 为纯 BGM 曲目、转写出歌词
- * 而非人声时的换轨重转）。
+ * audioSource="video"：换轨重转——跳过 excludeKind 那一类源，换下一类。
  */
 export async function fetchDouyinAwemeAudio(
 	tabId: number,
 	awemeId: string,
 	audioSource?: "video",
+	excludeKind?: DouyinAudioCandidate["kind"],
 ): Promise<DouyinAwemeAudio> {
 	let resp: any;
 	try {
@@ -201,6 +234,7 @@ export async function fetchDouyinAwemeAudio(
 			action: "getDouyinAwemeData",
 			awemeId,
 			audioSource,
+			excludeKind,
 		})) as any;
 	} catch (error) {
 		throw new Error(

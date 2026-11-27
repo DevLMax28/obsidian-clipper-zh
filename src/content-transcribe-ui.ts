@@ -8,6 +8,8 @@ import {
 } from "./utils/bilibili-extractor";
 import {
 	DOUYIN_TRANSCRIBE_NEED_PREFIX,
+	douyinActiveVideoSignature,
+	douyinAudioTrackLabel,
 	isDouyinSiteUrl,
 	resolveDouyinViewingContextDeep,
 } from "./utils/douyin-extractor";
@@ -30,9 +32,8 @@ const dismissedDone = new Set<string>();
  * B 站与抖音共用；仅对"剪藏时确认无字幕"的视频显示（读 extractor 写入的
  * 标记），有字幕轨或已有转写的视频不显示。
  * 抖音侧不按入口页分类：任意站内页（feed/搜索/主页模态/分享落地/详情）由
- * resolveDouyinViewingContext 统一判定"正在观看单个视频"。
- * 已完成态为小徽标：可换轨重转（抖音 music 轨转出 BGM 时切视频混合轨）、
- * 可关闭提示；不再常驻大块面板。
+ * resolveDouyinViewing 统一判定"正在观看单个视频"。
+ * 已完成态为小徽标：可换轨重转、可关闭提示；不再常驻大块面板。
  */
 export function initTranscribeUi(): void {
 	if (!isPanelSupportedUrl(location.href)) return;
@@ -46,14 +47,19 @@ export function initTranscribeUi(): void {
 	}
 	// 剪藏刚确认"无字幕"（标记变化）：无需刷新页面，浮层立即重挂
 	window.addEventListener(TRANSCRIBE_NEED_EVENT, mount);
-	// SPA 切视频：URL 变化时重挂
+	// 切换视频：URL 变化（弹窗/详情）或主位 video 变化（沉浸式 feed
+	// 切视频不改 URL）时重挂
 	let lastHref = location.href;
+	let lastVideoSignature = douyinActiveVideoSignature(document);
 	setInterval(() => {
-		if (location.href !== lastHref) {
-			lastHref = location.href;
-			if (isPanelSupportedUrl(location.href)) {
-				mount();
-			}
+		const hrefChanged = location.href !== lastHref;
+		const signature = douyinActiveVideoSignature(document);
+		const videoChanged = signature !== lastVideoSignature && signature !== "";
+		if (!hrefChanged && !videoChanged) return;
+		lastHref = location.href;
+		lastVideoSignature = signature;
+		if (isPanelSupportedUrl(location.href)) {
+			mount();
 		}
 	}, 1500);
 }
@@ -75,8 +81,8 @@ async function resolvePanelTarget(): Promise<PanelTarget | null> {
 		};
 	}
 	if (isDouyinSiteUrl(location.href)) {
-		// 通用"正在观看单个视频"判定（含群聊/消息等无链接入口的桥兜底）：
-		// URL 路径/参数（modal_id 等）→ 大 video 视口启发式 → 桥最近条目。
+		// 通用"正在观看单个视频"判定：页面探针（在播 video 所属视频）→
+		// URL 路径/参数 → 链接启发式 → 桥最近条目
 		const context = await resolveDouyinViewingContextDeep(document);
 		if (!context) return null;
 		return {
@@ -185,26 +191,20 @@ async function renderPanel(): Promise<void> {
 		if (currentState?.status === "done") {
 			box.classList.add("done");
 			const msg = messageSpan();
-			// 轨来源标注（抖音）：旧缓存无标记时按历史策略显示"原声轨"
+			// 轨来源标注（抖音）：视频音轨 / 音乐轨
 			const track =
 				target.platform === "douyin"
-					? currentState.audioSource === "video"
-						? "（视频混合轨）"
-						: "（原声轨）"
+					? douyinAudioTrackLabel(currentState.audioSource)
 					: "";
 			msg.textContent = getMessage("transcribePanelDone") + track;
-			// 换轨重转：抖音 music 轨转出 BGM 歌词时切视频混合轨再转
+			// 换轨重转：跳过上次用的那类源，换下一类重来（上次是音乐轨时
+			// 必然能换到视频音轨；已是视频音轨时在独立音轨与整段流之间互换）
 			const redo = document.createElement("button");
-			redo.textContent =
-				getMessage("transcribePanelRedo") +
-				(target.platform === "douyin" &&
-				currentState.audioSource !== "video"
-					? ""
-					: "");
+			redo.textContent = getMessage("transcribePanelRedo");
 			redo.title = getMessage("transcribePanelRedoHint");
 			redo.addEventListener("click", () => {
 				void clearTranscribeCache(target.targetKey).then(() => {
-					start({ switchAudio: true });
+					start({ switchAudio: true, excludeKind: currentState.audioKind });
 				});
 			});
 			const dismiss = document.createElement("button");
@@ -254,7 +254,10 @@ async function renderPanel(): Promise<void> {
 		render(state);
 	};
 
-	const start = (options?: { switchAudio?: boolean }) => {
+	const start = (options?: {
+		switchAudio?: boolean;
+		excludeKind?: "dash" | "stream" | "music";
+	}) => {
 		// 点击后立即进入"启动中"态：init 阶段（取流/建计划）可能数秒，
 		// 此前显示"…"且状态未就绪会被误渲染回按钮，看起来像点击无效闪烁
 		render({ status: "running", starting: true });
@@ -264,6 +267,7 @@ async function renderPanel(): Promise<void> {
 						action: "startDouyinTranscribe",
 						awemeId: target.awemeId,
 						audioSource: options?.switchAudio ? "video" : "auto",
+						excludeKind: options?.excludeKind,
 					}
 				: {
 						action: "startBilibiliTranscribe",

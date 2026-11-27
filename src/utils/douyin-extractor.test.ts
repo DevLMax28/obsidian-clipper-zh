@@ -22,6 +22,7 @@ import {
 	parseDouyinUrl,
 	parseWebVttCues,
 	resolveDouyinViewingContext,
+	resolveDouyinViewingContextDeep,
 	isMusicUrlLike,
 	sanitizeDouyinHashtags,
 	selectDouyinCaptionTrack,
@@ -115,27 +116,33 @@ describe("findAwemeInDouyinSsr", () => {
 });
 
 describe("extractDouyinAwemeInfo", () => {
-	test("normalizes aweme fields, prefers original sound", () => {
+	test("normalizes aweme fields and exposes the video's own audio streams", () => {
 		const info = extractDouyinAwemeInfo(AWEME)!;
 		expect(info.awemeId).toBe("7301234567890");
 		expect(info.title).toBe("标题行");
 		expect(info.description).toContain("第二行简介");
 		expect(info.author).toBe("测试作者");
 		expect(info.durationMs).toBe(90000);
-		expect(info.audioUrl).toBe("https://v3-web.douyinvod.com/orig.mp3");
-		expect(info.audioMime).toBe("audio/mpeg");
+		// 夹具没有独立音轨：视频自带的声音来自整段流；music 只是兜底字段
+		expect(info.audioTracks).toEqual([]);
+		expect(info.videoStreams).toEqual([
+			{ urls: ["https://www.douyin.com/aweme/v1/play/?video_id=x"], sizeBytes: 5000000 },
+		]);
+		expect(info.musicUrl).toBe("https://v3-web.douyinvod.com/orig.mp3");
+		expect(info.videoAudioAvailable).toBe(true);
 		expect(info.captions).toEqual([
 			{ url: "https://v3-web.douyinvod.com/caption.vtt", lang: "zh" },
 		]);
 		expect(info.isImageAlbum).toBe(false);
 	});
 
-	test("falls back to play_addr when music track missing", () => {
+	test("no playable video audio when both play_addr and music track are missing", () => {
 		const aweme = JSON.parse(JSON.stringify(AWEME));
 		aweme.music = {};
+		aweme.video.play_addr = {};
 		const info = extractDouyinAwemeInfo(aweme)!;
-		expect(info.audioUrl).toContain("/aweme/v1/play/");
-		expect(info.audioMime).toBe("audio/mp4");
+		expect(info.videoAudioAvailable).toBe(false);
+		expect(info.musicUrl).toBe("");
 	});
 
 	test("detects image albums", () => {
@@ -274,8 +281,10 @@ describe("extractDouyinStructuredContent", () => {
 			[
 				`dyTranscript:${AWEME.aweme_id}`,
 				{
-					schemaVersion: 2,
+					schemaVersion: 3,
 					model: "Qwen/Qwen3-ASR-1.7B",
+					audioSource: "video",
+					audioKind: "dash",
 					segments: [
 						{ startSec: 0, durationSec: 30, text: "转写第一段。" },
 						{ startSec: 30, durationSec: 30, text: "转写第二段。" },
@@ -293,11 +302,48 @@ describe("extractDouyinStructuredContent", () => {
 		cleanup();
 		expect(content?.transcriptText).toContain("转写第一段");
 		expect(content?.subtitleNotice).toContain("AI 语音转写");
+		expect(content?.subtitleNotice).toContain("视频音轨");
 		// 第二段时间锚为真实 30s
 		const second = content?.transcript.find((c) =>
 			c.content.includes("第二段"),
 		);
 		expect(second?.from).toBeGreaterThanOrEqual(30);
+	});
+
+	test("music-track transcript is never used as the video's subtitles; stale cache invalidated", async () => {
+		// 旧版策略（music 轨优先）留下的成品：转出的可能是 BGM 歌词而非视频人声
+		const aweme = JSON.parse(JSON.stringify(AWEME));
+		aweme.video.cla_info = {};
+		const storage = new Map([
+			[
+				`dyTranscript:${AWEME.aweme_id}`,
+				{
+					schemaVersion: 2,
+					model: "Qwen/Qwen3-ASR-1.7B",
+					segments: [{ startSec: 0, durationSec: 30, text: "想起了当年的事，好不惨然啊" }],
+					createdAt: 1,
+				},
+			],
+		]);
+		const { removed, written } = setupStorage(storage);
+		const sendMessage = vi.mocked(browser.runtime.sendMessage);
+		const cleared: string[] = [];
+		sendMessage.mockImplementation(async (message: any) => {
+			if (message.action === "clearTranscribeCache") cleared.push(message.targetKey);
+			throw new Error(`unexpected ${message.action}`);
+		});
+		const doc = makeDoc(
+			`https://www.douyin.com/video/${AWEME.aweme_id}`,
+			{ app: { videoInfoRes: { item_list: [aweme] } } },
+		);
+		const content = await extractDouyinStructuredContent(doc);
+		cleanup();
+		expect(content?.transcript).toHaveLength(0);
+		expect(content?.subtitleNotice).toContain("音乐轨");
+		expect([...removed]).toContain(`dyTranscript:${AWEME.aweme_id}`);
+		expect(cleared).toEqual([`dy:${AWEME.aweme_id}`]);
+		// 标记"需转写"：浮层重新给出转写入口
+		expect([...written]).toContain(`dyNeedsTranscribe:${AWEME.aweme_id}`);
 	});
 
 	test("marks transcribe need when no captions and no cache", async () => {
@@ -489,10 +535,39 @@ describe("feed 页与陈列页", () => {
 	});
 });
 
-describe("collectDouyinAwemeAudio（SSR/桥合并）", () => {
+describe("collectDouyinAwemeAudio（候选音源）", () => {
 	function cleanup() {
 		vi.mocked(browser.runtime.sendMessage).mockReset();
 	}
+
+	/** PC 站内形态（精选/详情页内联数据、播放器组件数据），字段取自真实页面 */
+	const CAMEL_DETAIL = {
+		awemeId: "7669413824977954801",
+		awemeType: 0,
+		createTime: 1785674558,
+		desc: "人生代代无穷已",
+		authorInfo: { nickname: "夺好听" },
+		images: [],
+		video: {
+			duration: 182647,
+			playAddr: [{ src: "https://v26-web.douyinvod.com/muxed-1080/" }],
+			playAddrSize: 8861230,
+			bitRateAudioList: [
+				{
+					mediaType: "audio",
+					size: 1161373,
+					urlList: [
+						{ src: "https://v26-web.douyinvod.com/data-audio/media-audio-und-mp4a/?a=6383" },
+					],
+				},
+			],
+		},
+		music: {
+			playUrl: {
+				urlList: ["https://lf26-music-east.douyinstatic.com/obj/ies-music-hj/760.mp3"],
+			},
+		},
+	};
 
 	test("merges SSR and bridge data, preferring the more complete copy", async () => {
 		// SSR 缺 play_addr/music（直入详情页的常见形态）
@@ -515,23 +590,29 @@ describe("collectDouyinAwemeAudio（SSR/桥合并）", () => {
 			AWEME.aweme_id,
 		);
 		cleanup();
-		expect(audio?.audioUrl).toBe(AWEME.music.play_url.url_list[0]);
 		expect(audio?.durationSec).toBe(90);
+		// 桥数据只有整段流：排在网络层候选之后、music 之前
+		expect(audio?.audioUrl).toBe("https://www.douyin.com/aweme/v1/play/?video_id=x");
+		expect(audio?.sources.map((source) => source.kind)).toEqual(["stream", "music"]);
+		expect(audio?.sources[0].audioSource).toBe("video");
 	});
 
 	const ACTIVE_URL =
 		"https://v26-web.douyinvod.com/aa4e/media-audio-und-mp4a/?a=6383&mime_type=video_mp4";
 
 	/** 数据源全空（群聊分享视频页面重开后的真实形态：无任何数据接口） */
-	function mockNoAwemeData(activeUrl?: string | null) {
+	function mockNoAwemeData(activeUrls: string[] = []) {
 		const sendMessage = vi.mocked(browser.runtime.sendMessage);
 		const calls: any[] = [];
 		sendMessage.mockImplementation(async (message: any) => {
 			calls.push(message);
+			if (message.action === "probeDouyinPage") {
+				return { success: true, probe: { videos: [] } };
+			}
 			if (message.action === "fetchDouyinBridgeData") return { aweme: null };
 			if (message.action === "fetchDouyinFeedApi") return { success: false };
-			if (message.action === "getActiveMediaAudioTrack") {
-				return { success: true, url: activeUrl ?? null };
+			if (message.action === "getMediaAudioTracks") {
+				return { success: true, urls: activeUrls };
 			}
 			throw new Error(`unexpected ${message.action}`);
 		});
@@ -546,8 +627,8 @@ describe("collectDouyinAwemeAudio（SSR/桥合并）", () => {
 		);
 	}
 
-	test("换轨 + 数据全空：网络层音轨兜底（数据无关），og:title 做热词", async () => {
-		const { calls } = mockNoAwemeData(ACTIVE_URL);
+	test("换轨 + 数据全空：网络层音轨兜底（数据无关），og:title 做热词，需校验归属", async () => {
+		const { calls } = mockNoAwemeData([ACTIVE_URL]);
 		const audio = await collectDouyinAwemeAudio(noDataDoc(), "7669413824977954801", {
 			audioSource: "video",
 		});
@@ -555,28 +636,229 @@ describe("collectDouyinAwemeAudio（SSR/桥合并）", () => {
 		expect(audio?.audioUrl).toBe(ACTIVE_URL);
 		expect(audio?.audioSource).toBe("video");
 		expect(audio?.videoTrackAvailable).toBe(true);
+		expect(audio?.sources[0].kind).toBe("dash");
+		// 网络层地址不含视频标识：交给 background 按时长指纹校验
+		expect(audio?.sources[0].verifyDuration).toBe(true);
 		expect(audio?.durationSec).toBe(0);
 		expect(audio?.promptParts.join("")).toContain("人生代代无穷已");
-		// 换轨窗口（10 分钟）已随请求透传给 background
-		const query = calls.find((c) => c.action === "getActiveMediaAudioTrack");
-		expect(query?.maxAgeMs).toBe(10 * 60 * 1000);
+		// 时长未知：只信"正在播"的记录（3 分钟窗口）
+		const query = calls.find((c) => c.action === "getMediaAudioTracks");
+		expect(query?.maxAgeMs).toBe(3 * 60 * 1000);
 	});
 
-	test("auto + 数据全空：活跃音轨兜底（更保守的 3 分钟窗口），来源标 video", async () => {
-		const { calls } = mockNoAwemeData(ACTIVE_URL);
+	test("auto + 数据全空：同一兜底路径", async () => {
+		mockNoAwemeData([ACTIVE_URL]);
 		const audio = await collectDouyinAwemeAudio(noDataDoc(), "7669413824977954801");
 		cleanup();
 		expect(audio?.audioUrl).toBe(ACTIVE_URL);
 		expect(audio?.audioSource).toBe("video");
-		const query = calls.find((c) => c.action === "getActiveMediaAudioTrack");
-		expect(query?.maxAgeMs).toBe(3 * 60 * 1000);
 	});
 
 	test("auto + 数据全空 + 无活跃音轨：明确失败（null），不回落", async () => {
-		mockNoAwemeData(null);
+		mockNoAwemeData([]);
 		const audio = await collectDouyinAwemeAudio(noDataDoc(), "7669413824977954801");
 		cleanup();
 		expect(audio).toBeNull();
+	});
+
+	test("数据自带独立音轨排第一，其后才是网络层捕获、整段流、music", async () => {
+		const { calls } = mockNoAwemeData([ACTIVE_URL]);
+		// 精选/详情页内联数据：RENDER_DATA 整体 URI 编码、驼峰形态
+		const doc = makeDoc(
+			"https://www.douyin.com/jingxuan?modal_id=7669413824977954801",
+			undefined,
+			`<script id="RENDER_DATA" type="application/json">${encodeURIComponent(
+				JSON.stringify({ app: { videoDetail: CAMEL_DETAIL } }),
+			)}</script>`,
+		);
+		const audio = await collectDouyinAwemeAudio(doc, "7669413824977954801");
+		cleanup();
+		expect(audio?.durationSec).toBeCloseTo(182.647, 3);
+		expect(audio?.sources.map((source) => source.kind)).toEqual([
+			"dash",
+			"dash",
+			"stream",
+			"music",
+		]);
+		expect(audio?.sources[0].urls[0]).toContain("/data-audio/media-audio-und-mp4a/");
+		expect(audio?.sources[0].verifyDuration).toBe(false);
+		expect(audio?.sources[1].urls[0]).toBe(ACTIVE_URL);
+		expect(audio?.sources[1].verifyDuration).toBe(true);
+		expect(audio?.sources[2].urls[0]).toBe("https://v26-web.douyinvod.com/muxed-1080/");
+		expect(audio?.sources[3].urls[0]).toContain("ies-music-hj");
+		// 时长已知：归属可校验，网络层窗口放宽到签名有效期
+		const query = calls.find((c) => c.action === "getMediaAudioTracks");
+		expect(query?.maxAgeMs).toBe(4 * 60 * 60 * 1000);
+	});
+
+	test("换轨重转：跳过上次用过的那类源", async () => {
+		mockNoAwemeData([ACTIVE_URL]);
+		const doc = makeDoc(
+			"https://www.douyin.com/jingxuan?modal_id=7669413824977954801",
+			undefined,
+			`<script id="RENDER_DATA" type="application/json">${encodeURIComponent(
+				JSON.stringify({ app: { videoDetail: CAMEL_DETAIL } }),
+			)}</script>`,
+		);
+		const switched = await collectDouyinAwemeAudio(
+			doc,
+			"7669413824977954801",
+			{ audioSource: "video", excludeKind: "dash" },
+		);
+		cleanup();
+		expect(switched?.sources.map((source) => source.kind)).toEqual(["stream", "music"]);
+	});
+
+	test("图集：只有音乐轨，没有视频音轨", async () => {
+		const album = {
+			...AWEME,
+			images: [{}, {}],
+			video: { ...AWEME.video, duration: 0, play_addr: {} },
+		};
+		const sendMessage = vi.mocked(browser.runtime.sendMessage);
+		sendMessage.mockImplementation(async (message: any) => {
+			if (message.action === "probeDouyinPage") {
+				return { success: true, probe: { videos: [] } };
+			}
+			if (message.action === "fetchDouyinBridgeData") {
+				return { success: true, aweme: album };
+			}
+			throw new Error(`unexpected ${message.action}`);
+		});
+		const audio = await collectDouyinAwemeAudio(
+			makeDoc(`https://www.douyin.com/video/${AWEME.aweme_id}`),
+			AWEME.aweme_id,
+		);
+		cleanup();
+		expect(audio?.sources.map((source) => source.kind)).toEqual(["music"]);
+		expect(audio?.videoTrackAvailable).toBe(false);
+	});
+});
+
+describe("精选/详情页内联数据（RENDER_DATA，驼峰形态）", () => {
+	function cleanup() {
+		delete (browser as any).storage;
+		vi.mocked(browser.runtime.sendMessage).mockReset();
+	}
+
+	const CAMEL = {
+		awemeId: "7669413824977954801",
+		awemeType: 0,
+		createTime: 1785674558,
+		desc: "人生代代无穷已，江月年年望相似。\n不知江月待何人 #诗词",
+		authorInfo: { nickname: "夺好听" },
+		images: [],
+		video: {
+			duration: 182647,
+			playAddr: [{ src: "https://v26-web.douyinvod.com/muxed-1080/" }],
+			playAddrSize: 8861230,
+		},
+		music: { playUrl: { urlList: ["https://lf26-music-east.douyinstatic.com/obj/ies-music-hj/760.mp3"] } },
+	};
+
+	function renderDataDoc(camel: unknown, id = "7669413824977954801") {
+		return makeDoc(
+			`https://www.douyin.com/jingxuan?modal_id=${id}`,
+			undefined,
+			`<script id="RENDER_DATA" type="application/json">${encodeURIComponent(
+				JSON.stringify({ app: { videoDetail: camel, videoInfoRes: {} } }),
+			)}</script>`,
+		);
+	}
+
+	test("findAwemeInDouyinSsr 按 id 定位到 app.videoDetail（驼峰）", () => {
+		const data = { app: { videoDetail: CAMEL } };
+		// 不给 id：已知路径里没有它（历史行为不变）
+		expect(findAwemeInDouyinSsr(data)).toBeNull();
+		expect(findAwemeInDouyinSsr(data, CAMEL.awemeId)).toBe(CAMEL);
+	});
+
+	test("剪藏直接用内联数据：标题/作者/规范地址齐备，不再落到'数据不可读'", async () => {
+		// 桥里没有这个视频（弹窗视频不在 feed 列表里）、公开接口也不通——
+		// 数据只在页面内联数据里
+		const sendMessage = vi.mocked(browser.runtime.sendMessage);
+		sendMessage.mockImplementation(async (message: any) => {
+			if (message.action === "probeDouyinPage") {
+				return { success: true, probe: { videos: [] } };
+			}
+			return { success: false, error: "no" };
+		});
+		setupStorage(new Map());
+		const content = await extractDouyinStructuredContent(
+			renderDataDoc(CAMEL),
+		);
+		cleanup();
+		expect(content?.awemeId).toBe("7669413824977954801");
+		expect(content?.title).toBe("人生代代无穷已，江月年年望相似。");
+		expect(content?.author).toBe("夺好听");
+		expect(content?.awemeUrl).toBe(
+			"https://www.douyin.com/video/7669413824977954801",
+		);
+		expect(content?.published).toBe(new Date(1785674558 * 1000).toISOString());
+	});
+});
+
+describe("resolveDouyinViewingContextDeep（正在观看哪个视频）", () => {
+	function cleanup() {
+		vi.mocked(browser.runtime.sendMessage).mockReset();
+	}
+
+	function mockProbe(videos: unknown[]) {
+		const sendMessage = vi.mocked(browser.runtime.sendMessage);
+		const calls: any[] = [];
+		sendMessage.mockImplementation(async (message: any) => {
+			calls.push(message);
+			if (message.action === "probeDouyinPage") {
+				return { success: true, probe: { videos } };
+			}
+			return { success: false };
+		});
+		return { calls };
+	}
+
+	const PLAYING = (awemeId: string | null, durationSec = 182.634) => ({
+		durationSec,
+		currentSrc: "",
+		visibleRatio: 0.95,
+		playing: true,
+		aweme: null,
+		awemeId,
+	});
+
+	test("沉浸式 feed：URL 不带任何参数，以在播 video 所属的视频为准", async () => {
+		mockProbe([PLAYING("7707853313353684800", 59.867)]);
+		const doc = makeDoc("https://www.douyin.com/follow");
+		const context = await resolveDouyinViewingContextDeep(doc);
+		cleanup();
+		expect(context).toEqual({ awemeId: "7707853313353684800" });
+	});
+
+	test("弹窗内滑到相邻视频：以在播视频为准，URL 里的 modal_id 只是后备", async () => {
+		mockProbe([PLAYING("7684752891006044346", 127.4)]);
+		const doc = makeDoc(
+			"https://www.douyin.com/jingxuan?modal_id=7669413824977954801",
+		);
+		const context = await resolveDouyinViewingContextDeep(doc);
+		cleanup();
+		expect(context).toEqual({ awemeId: "7684752891006044346" });
+	});
+
+	test("探针读不到所属视频（组件数据缺失）：退回 URL 参数", async () => {
+		mockProbe([PLAYING(null)]);
+		const doc = makeDoc(
+			"https://www.douyin.com/search/关键词?modal_id=789&type=video",
+		);
+		const context = await resolveDouyinViewingContextDeep(doc);
+		cleanup();
+		expect(context).toEqual({ awemeId: "789" });
+	});
+
+	test("陈列页没有在播视频：null（交由上层给指引）", async () => {
+		mockProbe([]);
+		const doc = makeDoc("https://www.douyin.com/user/abc?showTab=like");
+		const context = await resolveDouyinViewingContextDeep(doc);
+		cleanup();
+		expect(context).toBeNull();
 	});
 });
 
@@ -660,7 +942,9 @@ describe("resolveDouyinViewingContext", () => {
 });
 
 describe("extractDouyinAwemeInfo 音轨选择", () => {
-	test("默认原声轨优先，video 偏好切混合轨", () => {
+	test("视频自带的声音优先于 music 轨：有独立音轨/整段流就不会选 music", () => {
+		// music 轨可能是截短的原声或 BGM 曲目（实测 182 秒视频只给 82 秒），
+		// 转出来是歌词而非视频人声——它只在没有任何视频音轨时兜底
 		const aweme = {
 			...AWEME,
 			video: {
@@ -671,14 +955,12 @@ describe("extractDouyinAwemeInfo 音轨选择", () => {
 				},
 			},
 		};
-		const auto = extractDouyinAwemeInfo(aweme);
-		expect(auto?.audioUrl).toBe(AWEME.music.play_url.url_list[0]);
-		expect(auto?.audioSource).toBe("music");
-		const switched = extractDouyinAwemeInfo(aweme, {
-			audioSource: "video",
-		});
-		expect(switched?.audioUrl).toBe("https://v.douyin.com/mixed.mp4");
-		expect(switched?.audioSource).toBe("video");
+		const info = extractDouyinAwemeInfo(aweme)!;
+		expect(info.videoStreams.map((stream) => stream.urls[0])).toEqual([
+			"https://v.douyin.com/mixed.mp4",
+		]);
+		expect(info.musicUrl).toBe(AWEME.music.play_url.url_list[0]);
+		expect(info.videoAudioAvailable).toBe(true);
 	});
 
 	test("文案 hashtag 清洗生效", () => {
@@ -809,7 +1091,7 @@ describe("流式/降级数据修复", () => {
 		).toBe(false);
 	});
 
-	test("play_addr 塞 mp3 的降级数据：换轨请求仍落 music 轨且 videoTrackAvailable=false", () => {
+	test("play_addr 塞 mp3 的降级数据：没有视频音轨，只剩 music 轨兜底", async () => {
 		const degraded = {
 			...AWEME,
 			video: {
@@ -822,12 +1104,23 @@ describe("流式/降级数据修复", () => {
 				},
 			},
 		};
-		const info = extractDouyinAwemeInfo(degraded, {
-			audioSource: "video",
+		expect(extractDouyinAwemeInfo(degraded)?.videoAudioAvailable).toBe(false);
+		const sendMessage = vi.mocked(browser.runtime.sendMessage);
+		sendMessage.mockImplementation(async (message: any) => {
+			if (message.action === "probeDouyinPage") {
+				return { success: true, probe: { videos: [] } };
+			}
+			if (message.action === "fetchDouyinBridgeData") {
+				return { success: true, aweme: degraded };
+			}
+			throw new Error(`unexpected ${message.action}`);
 		});
-		expect(info?.videoTrackAvailable).toBe(false);
-		expect(info?.audioSource).toBe("music");
-		expect(info?.audioUrl).toBe(AWEME.music.play_url.url_list[0]);
+		const doc = makeDoc(`https://www.douyin.com/video/${AWEME.aweme_id}`);
+		const audio = await collectDouyinAwemeAudio(doc, AWEME.aweme_id);
+		vi.mocked(browser.runtime.sendMessage).mockReset();
+		expect(audio?.sources.map((source) => source.kind)).toEqual(["music"]);
+		expect(audio?.audioSource).toBe("music");
+		expect(audio?.videoTrackAvailable).toBe(false);
 	});
 
 	test("真视频流数据：换轨请求取 play_addr 且 available=true", () => {
@@ -843,10 +1136,10 @@ describe("流式/降级数据修复", () => {
 				},
 			},
 		};
-		const info = extractDouyinAwemeInfo(full, { audioSource: "video" });
-		expect(info?.videoTrackAvailable).toBe(true);
-		expect(info?.audioSource).toBe("video");
-		expect(info?.isImageAlbum).toBe(false);
+		const info = extractDouyinAwemeInfo(full)!;
+		expect(info.videoAudioAvailable).toBe(true);
+		expect(info.videoStreams[0].urls[0]).toBe("https://v.douyin.com/obj/video.m4a");
+		expect(info.isImageAlbum).toBe(false);
 	});
 });
 

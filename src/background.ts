@@ -28,8 +28,9 @@ import {
 } from "./background-douyin-fetch";
 import {
 	initMediaAudioWatch,
-	getActiveAudioTrackUrl,
+	listActiveAudioTrackUrls,
 } from "./background-media-watch";
+import { probeDouyinActiveVideo } from "./utils/douyin-page-probe";
 
 const bgLogger = createLogger("Background");
 
@@ -584,8 +585,10 @@ browser.runtime.onMessage.addListener(
 					page?: number;
 					durationSec?: number;
 					awemeId?: string;
-					/** 抖音音轨选择：video=视频混合轨（music 轨转出 BGM 时换轨重转） */
+					/** 抖音音轨选择：video=换轨重转（跳过上次用过的那类源） */
 					audioSource?: "auto" | "video";
+					/** 换轨重转时跳过的源类别 */
+					excludeKind?: "dash" | "stream" | "music";
 				};
 				// 转写是分钟级长任务：先同步校验并立即应答（消息通道撑不了几分钟），
 				// 任务本身 fire-and-forget，进度经状态轮询、结果经通知送达。
@@ -605,13 +608,14 @@ browser.runtime.onMessage.addListener(
 					// cid 未知时由编排层自行经 view API 解析（含多 P 按 page 匹配）
 					await startTranscribeTask(
 						isDouyin
-						? {
-								platform: "douyin",
-								awemeId: transcribeRequest.awemeId || "",
-								tabId: sender.tab?.id ?? -1,
-								settings: transcribeSettings,
-								audioSource: transcribeRequest.audioSource,
-							}
+							? {
+									platform: "douyin",
+									awemeId: transcribeRequest.awemeId || "",
+									tabId: sender.tab?.id ?? -1,
+									settings: transcribeSettings,
+									audioSource: transcribeRequest.audioSource,
+									excludeKind: transcribeRequest.excludeKind,
+								}
 							: {
 									platform: "bilibili",
 									bvid: transcribeRequest.bvid || "",
@@ -654,6 +658,7 @@ browser.runtime.onMessage.addListener(
 										// init 期间（chunkPlan 未就绪）浮层显示"启动中"
 										starting: !state.chunkPlan?.length,
 										audioSource: state.audioSourceUsed,
+										audioKind: state.audioKindUsed,
 									}
 								: { success: true, status: null },
 						);
@@ -746,10 +751,9 @@ browser.runtime.onMessage.addListener(
 				return true;
 			}
 
-			if (typedRequest.action === "getActiveMediaAudioTrack") {
-				// 换轨重转兜底：返回本 tab 最近捕获的 douyinvod 音频轨 URL
-				// （webRequest 网络层记录，不受页面 performance buffer 溢出影响）。
-				// maxAgeMs：调用方的新鲜度窗口（防同 tab 前一个视频的错轨）
+			if (typedRequest.action === "getMediaAudioTracks") {
+				// 网络层捕获的本 tab 音轨地址（不含视频标识，只是候选——
+				// 归属由转写侧按时长指纹校验）。maxAgeMs：调用方的新鲜度窗口
 				const tabId = sender.tab?.id;
 				if (tabId == null) {
 					sendResponse({ success: false, error: "No tab ID" });
@@ -760,9 +764,42 @@ browser.runtime.onMessage.addListener(
 					"number"
 						? (typedRequest as unknown as { maxAgeMs: number }).maxAgeMs
 						: undefined;
-				getActiveAudioTrackUrl(tabId, maxAgeMs)
-					.then((url) => {
-						sendResponse({ success: true, url });
+				listActiveAudioTrackUrls(tabId, maxAgeMs)
+					.then((urls) => {
+						sendResponse({ success: true, urls });
+					})
+					.catch((error) => {
+						sendResponse({
+							success: false,
+							error:
+								error instanceof Error
+									? error.message
+									: String(error),
+						});
+					});
+				return true;
+			}
+
+			if (typedRequest.action === "probeDouyinPage") {
+				// 页面探针：在页面 MAIN world 找出正在观看的 video 及其所属
+				// 视频（播放器组件数据 / 时长指纹）。内容脚本处于隔离世界，
+				// 读不到页面挂在 DOM 上的组件数据，必须经这里执行。
+				const tabId = sender.tab?.id;
+				if (!tabId) {
+					sendResponse({ success: false, error: "No tab ID" });
+					return true;
+				}
+				chrome.scripting
+					.executeScript({
+						target: { tabId },
+						world: "MAIN",
+						func: probeDouyinActiveVideo,
+					})
+					.then((results) => {
+						sendResponse({
+							success: true,
+							probe: results?.[0]?.result ?? { videos: [] },
+						});
 					})
 					.catch((error) => {
 						sendResponse({

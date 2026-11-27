@@ -16,6 +16,7 @@
 import {
 	collectAwemesFromJson,
 	extractJsonChunks,
+	getAwemeId,
 	mayContainAwemes,
 } from "./utils/aweme-shapes";
 
@@ -36,12 +37,35 @@ import {
 		url !== "" &&
 		!STATIC_ASSET_PATTERN.test(url.split("?")[0]);
 
+	/** 数据完整度：同一视频可能既有完整对象、也有只带 id 的引用型小对象。 */
+	const completeness = (aweme: any): number => {
+		const video = aweme?.video;
+		if (!video) return 0;
+		let score = 0;
+		if (Number(video.duration) > 0) score += 2;
+		if (Array.isArray(video.play_addr?.url_list) && video.play_addr.url_list.length) {
+			score += 4;
+		}
+		if (Array.isArray(video.playAddr) && video.playAddr.length) score += 4;
+		return score;
+	};
+
 	const absorb = (json: any): void => {
 		try {
 			const items = collectAwemesFromJson(json);
 			let added = false;
 			for (const aweme of items) {
-				store.byId[String(aweme.aweme_id)] = {
+				const id = getAwemeId(aweme) as string;
+				const existing = store.byId[id];
+				if (existing) {
+					// 引用型小对象不能覆盖已有的完整数据；同一份数据再次出现只刷新时间
+					if (completeness(existing.aweme) >= completeness(aweme)) {
+						existing.ts = Date.now();
+						added = true;
+						continue;
+					}
+				}
+				store.byId[id] = {
 					aweme,
 					ts: Date.now(),
 				};

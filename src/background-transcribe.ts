@@ -8,7 +8,16 @@ import {
 import {
 	fetchDouyinAwemeAudio,
 	fetchDouyinAudioDirect,
+	type DouyinAudioCandidate,
+	type DouyinAwemeAudio,
 } from "./background-douyin-fetch";
+import {
+	DOUYIN_TRANSCRIPT_SCHEMA_VERSION,
+	douyinAudioTrackLabel,
+	isTrustedDouyinTranscript,
+	type DouyinAudioKind,
+} from "./utils/douyin-aweme";
+import { parseMp4DurationSec } from "./utils/mp4-boxes";
 import { loadSettings } from "./utils/storage-utils";
 import { createLogger } from "./utils/logger";
 import {
@@ -108,9 +117,10 @@ export interface TranscribeTaskState {
 	completedSlices: number;
 	promptContext: string;
 	audioUrl: string;
-	/** 抖音：实际使用的音轨（music 原声 / video 混合）——状态查询与完成
-	 * 通知透出，换轨重转是否生效一目了然 */
+	/** 抖音：实际使用的音轨（music / video）——状态查询与完成通知透出 */
 	audioSourceUsed?: "music" | "video";
+	/** 抖音：更细的来源类别（换轨重转据此换源） */
+	audioKindUsed?: DouyinAudioKind;
 	/** 解码宿主页（恢复中断任务时重连）。 */
 	tabId?: number;
 	error?: string;
@@ -347,16 +357,21 @@ export interface TranscribeAudioSource {
 	/** 解码失败整块直传时的兜底格式 */
 	fallbackMime: string;
 	fallbackExt: string;
-	/** 抖音：实际使用的音轨（换轨重转透明化，写入成品缓存供剪藏标注） */
+	/** 抖音：实际使用的音轨（music / video），写入成品缓存供剪藏标注 */
 	audioSourceUsed?: "music" | "video";
+	/** 抖音：更细的来源类别（换轨重转据此换源） */
+	audioKindUsed?: DouyinAudioKind;
 	planBlocks(): Promise<TranscribeBlockPlan[]>;
 	downloadBlockAudio(block: TranscribeBlockPlan): Promise<ArrayBuffer>;
 	/** 恢复中断任务时刷新签名 URL（best-effort，失败保持原 URL）。 */
 	refreshAudioUrl(): Promise<void>;
-	/** 断点续传：采用已持久化的分块计划与音频 URL（源内部闭包状态恢复）。 */
+	/** 断点续传：采用已持久化的分块计划与音频 URL（源内部闭包状态恢复）。
+	 * 音源标注一并沿用——续传完成的成品仍要标明用的是哪条音轨。 */
 	adoptResume(resumed: {
 		chunkPlan: TranscribeBlockPlan[];
 		audioUrl: string;
+		audioSource?: "music" | "video";
+		audioKind?: DouyinAudioKind;
 	}): void;
 }
 
@@ -602,12 +617,108 @@ function createBilibiliSource(
 	return source;
 }
 
-/** 抖音音频源：页面数据取原声/播放地址 → 整段单块下载。 */
+/**
+ * 时长指纹容差（秒）：数据时长按毫秒给、音轨 mvhd 按 timescale 换算，实测
+ * 两者与 video.duration 相差 <0.02s；留 1s 余量兼容按秒取整的数据。
+ */
+export const DOUYIN_TRACK_DURATION_TOLERANCE_SEC = 1;
+
+/** 把页面给的音频元数据归成候选列表（旧形态只有单一地址）。 */
+function toDouyinCandidates(aweme: DouyinAwemeAudio): DouyinAudioCandidate[] {
+	if (aweme.sources?.length) return aweme.sources;
+	const isVideo = aweme.audioSource === "video";
+	return [
+		{
+			kind: isVideo ? "dash" : "music",
+			audioSource: isVideo ? "video" : "music",
+			urls: [aweme.audioUrl],
+			audioMime: aweme.audioMime,
+			audioExt: aweme.audioExt,
+			sizeBytes: aweme.sizeBytes,
+			verifyDuration: false,
+		},
+	];
+}
+
+/**
+ * 按页面给出的优先级逐个取用候选音源，整段下载并校验：
+ * - 同一候选的多个地址（CDN 主备 / 接口中转）依次尝试；
+ * - 网络层捕获的地址不含视频标识：解出音轨时长与预期时长比对，不符即换
+ *   下一个（同 tab 会预加载相邻视频的音轨，不校验就会转错视频）；
+ * - 全部落空时给出可读原因，不静默换到别的音轨。
+ */
+async function pickDouyinAudio(
+	aweme: DouyinAwemeAudio,
+	expectedSec: number,
+	download: (url: string) => Promise<ArrayBuffer>,
+): Promise<{
+	candidate: DouyinAudioCandidate;
+	url: string;
+	audio: ArrayBuffer;
+	trackDurationSec: number;
+}> {
+	const candidates = toDouyinCandidates(aweme);
+	if (!candidates.length) {
+		throw new Error(
+			"未获取到音频地址：请让视频播放几秒后重试（页面无可用音频数据）",
+		);
+	}
+	let downloadFailed = false;
+	let attributionFailed = false;
+	for (const candidate of candidates) {
+		let audio: ArrayBuffer | null = null;
+		let usedUrl = "";
+		for (const url of candidate.urls) {
+			try {
+				audio = await download(url);
+				usedUrl = url;
+				break;
+			} catch (error) {
+				logger.warn("Douyin audio url failed, trying next", {
+					kind: candidate.kind,
+					host: (() => {
+						try {
+							return new URL(url).hostname;
+						} catch {
+							return "";
+						}
+					})(),
+					error: String(error).slice(0, 80),
+				});
+			}
+		}
+		if (!audio) {
+			downloadFailed = true;
+			continue;
+		}
+		const trackDurationSec =
+			parseMp4DurationSec(new Uint8Array(audio)) ?? 0;
+		if (candidate.verifyDuration) {
+			const tolerable = Math.max(DOUYIN_TRACK_DURATION_TOLERANCE_SEC, expectedSec * 0.01);
+			if (!trackDurationSec || Math.abs(trackDurationSec - expectedSec) > tolerable) {
+				attributionFailed = true;
+				logger.info("Douyin audio track skipped: duration mismatch", {
+					trackDurationSec: Math.round(trackDurationSec * 100) / 100,
+					expectedSec: Math.round(expectedSec * 100) / 100,
+				});
+				continue;
+			}
+		}
+		return { candidate, url: usedUrl, audio, trackDurationSec };
+	}
+	if (attributionFailed && !downloadFailed) {
+		throw new Error("未找到当前视频的音轨：请让视频播放几秒后重试");
+	}
+	throw new Error("视频音轨下载失败：地址可能已过期，请刷新页面后重试");
+}
+
+/** 抖音音频源：页面给出的候选音源按优先级取用 → 整段单块下载。 */
 function createDouyinSource(
 	input: {
 		awemeId: string;
 		tabId: number;
 		audioSource?: "auto" | "video";
+		excludeKind?: DouyinAudioKind;
 	},
 	deps: TaskDeps,
 ): TranscribeAudioSource {
@@ -615,6 +726,16 @@ function createDouyinSource(
 	const downloadAudio =
 		deps.downloadDouyinAudio ??
 		((url: string) => fetchDouyinAudioDirect(url, DOUYIN_AUDIO_MAX_BYTES));
+	const requestMeta = () =>
+		fetchAweme(
+			input.tabId,
+			input.awemeId,
+			input.audioSource === "video" ? "video" : undefined,
+			input.excludeKind,
+		);
+	/** planBlocks 已整段取到音频：解码阶段首次直接复用，重试再重新下载 */
+	let pendingAudio: ArrayBuffer | null = null;
+	let chosenKind: DouyinAudioKind | null = null;
 	const source: TranscribeAudioSource = {
 		platform: "douyin",
 		targetKey: `dy:${input.awemeId}`,
@@ -625,45 +746,51 @@ function createDouyinSource(
 		fallbackMime: "audio/mpeg",
 		fallbackExt: "mp3",
 		async planBlocks() {
-			const aweme = await fetchAweme(
-				input.tabId,
-				input.awemeId,
-				input.audioSource === "video" ? "video" : undefined,
-			);
-			if (aweme.durationSec > DOUYIN_DURATION_LIMIT_SEC) {
+			const aweme = await requestMeta();
+			const expectedSec = Number(aweme.durationSec) || 0;
+			const picked = await pickDouyinAudio(aweme, expectedSec, downloadAudio);
+			const durationSec = expectedSec || picked.trackDurationSec;
+			if (durationSec > DOUYIN_DURATION_LIMIT_SEC) {
 				throw new Error(
-					`视频时长 ${Math.round(aweme.durationSec / 60)} 分钟，超过抖音转写上限（约 20 分钟）`,
+					`视频时长 ${Math.round(durationSec / 60)} 分钟，超过抖音转写上限（约 20 分钟）`,
 				);
 			}
-			source.audioSourceUsed = aweme.audioSource ?? "music";
-			source.audioUrl = aweme.audioUrl;
-			source.durationSec = aweme.durationSec;
+			source.audioSourceUsed = picked.candidate.audioSource;
+			source.audioKindUsed = picked.candidate.kind;
+			source.audioUrl = picked.url;
+			source.durationSec = durationSec;
 			source.promptContext = buildPromptContext(aweme.promptParts);
-			source.fallbackMime = aweme.audioMime;
-			source.fallbackExt = aweme.audioExt;
+			source.fallbackMime = picked.candidate.audioMime;
+			source.fallbackExt = picked.candidate.audioExt;
+			chosenKind = picked.candidate.kind;
+			pendingAudio = picked.audio;
 			return [
 				{
 					start: 0,
-					end: Math.max(1, aweme.sizeBytes),
+					end: Math.max(1, picked.audio.byteLength),
 					startSec: 0,
-					durationSec: aweme.durationSec,
+					durationSec,
 				},
 			];
 		},
 		async downloadBlockAudio() {
+			if (pendingAudio) {
+				const audio = pendingAudio;
+				pendingAudio = null;
+				return audio;
+			}
 			return downloadAudio(source.audioUrl);
 		},
 		async refreshAudioUrl() {
 			// 抖音播放地址由页面数据提供：重新向页面取一次（best-effort，
 			// tab 已死时保持旧 URL——引擎首个解码请求会以宿主丢失暂停并给出
-			// 可读提示，而非在恢复阶段裸抛）
+			// 可读提示，而非在恢复阶段裸抛）。保持同类音源，避免续传时换了轨
 			try {
-				const aweme = await fetchAweme(
-					input.tabId,
-					input.awemeId,
-					input.audioSource === "video" ? "video" : undefined,
+				const aweme = await requestMeta();
+				const sameKind = toDouyinCandidates(aweme).find(
+					(candidate) => candidate.kind === chosenKind,
 				);
-				source.audioUrl = aweme.audioUrl;
+				source.audioUrl = sameKind?.urls[0] ?? aweme.audioUrl;
 			} catch (error) {
 				logger.warn("Douyin url refresh failed", {
 					error: String(error),
@@ -672,6 +799,10 @@ function createDouyinSource(
 		},
 		adoptResume(resumed) {
 			source.audioUrl = resumed.audioUrl;
+			// 续传沿用上次选定的音源：刷新地址时保持同类，成品标注也沿用
+			chosenKind = resumed.audioKind ?? null;
+			if (resumed.audioSource) source.audioSourceUsed = resumed.audioSource;
+			if (resumed.audioKind) source.audioKindUsed = resumed.audioKind;
 		},
 	};
 	return source;
@@ -806,9 +937,10 @@ export async function getTranscribeTaskStatus(
 				completedSlices: 0,
 				promptContext: "",
 				audioUrl: "",
-				// 成品缓存里的音轨来源透出（旧缓存无此字段 → undefined，面板
-				// 显示"原声轨"兜底——历史任务全部是 music 优先策略产物）
+				// 成品缓存里的音轨来源透出（旧缓存无此字段 → undefined，
+				// 按"音乐轨"展示——历史成品全部是 music 优先策略产物）
 				audioSourceUsed: (value as any)?.audioSource,
+				audioKindUsed: (value as any)?.audioKind,
 				createdAt: Number((value as any)?.createdAt) || 0,
 			};
 		}
@@ -1375,11 +1507,14 @@ async function runTranscribeEngine(
 	state.status = "done";
 	await deps.storageSet(taskKey, state);
 	await deps.storageSet(source.cacheKey, {
-		schemaVersion: 2,
+		// B 站成品结构未变（v2）；抖音 v3 起视频自带音轨优先，旧版成品不再采信
+		schemaVersion:
+			source.platform === "douyin" ? DOUYIN_TRANSCRIPT_SCHEMA_VERSION : 2,
 		model: state.model,
 		segments: assembleTranscript(state),
 		createdAt: Date.now(),
 		audioSource: source.audioSourceUsed,
+		audioKind: source.audioKindUsed,
 	});
 	await pruneTranscriptCaches();
 	(globalThis as any).chrome?.alarms?.clear("transcribe-heartbeat");
@@ -1394,13 +1529,9 @@ async function runTranscribeEngine(
 					: 0),
 		0,
 	);
-	// 完成通知标注音轨来源（抖音）：换轨重转是否生效在通知里即可确认
+	// 完成通知标注音轨来源（抖音）：用的是视频的声音还是音乐轨一目了然
 	const trackLabel =
-		state.platform === "douyin"
-			? state.audioSourceUsed === "video"
-				? "（视频混合轨）"
-				: "（原声轨）"
-			: "";
+		state.platform === "douyin" ? douyinAudioTrackLabel(state.audioSourceUsed) : "";
 	deps.notify(
 		failedCount
 			? `AI 转写完成${trackLabel}：${failedCount} 段失败，点击转写可补齐`
@@ -1424,9 +1555,11 @@ export type StartTranscribeInput =
 			awemeId: string;
 			tabId: number;
 			settings: TranscribeSettings;
-			/** 音轨选择：缺省 auto（music 原声优先）；video=混合轨（BGM 换轨重转） */
+			/** 音轨选择：缺省 auto；video=换轨重转（必须透传到页面侧取源） */
 			audioSource?: "auto" | "video";
-	  };
+			/** 换轨重转时跳过的源类别（上次用过的那类） */
+			excludeKind?: DouyinAudioKind;
+		};
 
 export async function startTranscribeTask(
 	input: StartTranscribeInput,
@@ -1443,8 +1576,15 @@ export async function startTranscribeTask(
 	let resolvedBiliCid = 0;
 	let resolvedBiliAid = 0;
 	if (input.platform === "douyin") {
+		// 注意：audioSource/excludeKind 必须透传——历史上这里只传了 id 和
+		// tabId，换轨重转到不了页面侧，点了也还是同一条音轨
 		source = createDouyinSource(
-			{ awemeId: input.awemeId, tabId: input.tabId },
+			{
+				awemeId: input.awemeId,
+				tabId: input.tabId,
+				audioSource: input.audioSource,
+				excludeKind: input.excludeKind,
+			},
 			deps,
 		);
 	} else {
@@ -1491,16 +1631,26 @@ export async function startTranscribeTask(
 
 	async function runLockedTargetTask(): Promise<void> {
 	const cached = await deps.storageGet(source.cacheKey);
-	// 仅完整成品才短路：带失败占位符的缓存允许重新转写补齐（历史 bug：
-	// 半成品缓存把后续重试全部挡在"已有转写"之外，失败片段永远无法补全）。
-	// 显式换轨重转（audioSource=video）不短路——即使成品完好也要重跑：
-	// 旧成品可能转的是 BGM 而非人声，用户换轨就是为了废弃它。
-	const requestedAudioSource =
-		input.platform === "douyin" ? (input.audioSource ?? "auto") : "auto";
-	if (cachedResultIsClean(cached) && requestedAudioSource !== "video") {
-		deps.notify("该视频已有 AI 转写字幕，重新剪藏即可使用");
-		return;
-	}
+		// 仅完整成品才短路：带失败占位符的缓存允许重新转写补齐（历史 bug：
+		// 半成品缓存把后续重试全部挡在"已有转写"之外，失败片段永远无法补全）。
+		// 显式换轨重转（audioSource=video）不短路——即使成品完好也要重跑：
+		// 旧成品可能转的是 BGM 而非人声，用户换轨就是为了废弃它。
+		// 同理，不是来自视频自带音轨的成品（旧版 music 优先策略留下的）即使
+		// 完整也不采信：内容很可能不是视频人声，按新策略重转。
+		const requestedAudioSource =
+			input.platform === "douyin" ? (input.audioSource ?? "auto") : "auto";
+		const untrustedDouyinCache =
+			input.platform === "douyin" &&
+			cachedResultIsClean(cached) &&
+			!isTrustedDouyinTranscript(cached);
+		if (
+			cachedResultIsClean(cached) &&
+			requestedAudioSource !== "video" &&
+			!untrustedDouyinCache
+		) {
+			deps.notify("该视频已有 AI 转写字幕，重新剪藏即可使用");
+			return;
+		}
 
 	const taskKey = transcribeTaskKey(source.targetKey);
 	const existing = (await deps.storageGet(taskKey)) as
@@ -1539,10 +1689,12 @@ export async function startTranscribeTask(
 						input.bvid,
 					)
 				: state.promptContext);
-		source.adoptResume({
-			chunkPlan: state.chunkPlan,
-			audioUrl: state.audioUrl,
-		});
+			source.adoptResume({
+				chunkPlan: state.chunkPlan,
+				audioUrl: state.audioUrl,
+				audioSource: existing.audioSourceUsed,
+				audioKind: existing.audioKindUsed,
+			});
 		await source.refreshAudioUrl();
 		state.audioUrl = source.audioUrl || state.audioUrl;
 		await deps.storageSet(taskKey, state);
@@ -1601,6 +1753,7 @@ export async function startTranscribeTask(
 				promptContext: source.promptContext,
 				audioUrl: source.audioUrl,
 				audioSourceUsed: source.audioSourceUsed,
+				audioKindUsed: source.audioKindUsed,
 				tabId: input.tabId,
 				createdAt: Date.now(),
 			};
